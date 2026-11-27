@@ -1534,7 +1534,7 @@ export class SessionManager {
         ]);
       }
 
-      if (options.onEvent || options.onChunk) {
+      if (options.onEvent || options.onChunk || options.onRateLimit) {
         // A throwing user callback must not corrupt the turn or leave the
         // sendChain unreleased — isolate each invocation.
         const safe = (fn: () => void): void => {
@@ -1554,6 +1554,9 @@ export class SessionManager {
           },
           onToolResult: (event: unknown) => {
             safe(() => options.onEvent?.({ type: 'tool_result', ...(event as object) } as StreamEvent));
+          },
+          onRateLimit: (info: unknown) => {
+            safe(() => options.onRateLimit?.(info));
           },
         };
       }

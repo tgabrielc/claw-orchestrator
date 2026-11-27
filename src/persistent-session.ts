@@ -862,6 +862,11 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
 
       case 'rate_limit_event':
         this._noteRateLimit((event as Record<string, unknown>).rate_limit_info);
+        try {
+          this._streamCallbacks?.onRateLimit?.((event as Record<string, unknown>).rate_limit_info);
+        } catch (err) {
+          this.emit(SESSION_EVENT.LOG, `[stream callback error] onRateLimit: ${(err as Error).message}`);
+        }
         this.emit(SESSION_EVENT.EVENT, event);
         break;
 

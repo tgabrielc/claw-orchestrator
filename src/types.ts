@@ -700,6 +700,8 @@ export interface SendOptions {
   stream?: boolean;
   onChunk?: (chunk: string) => void;
   onEvent?: (event: StreamEvent) => void;
+  /** Claude only: the CLI's `rate_limit_info` from each turn (status, resetsAt, unifiedWindows with utilization per window). */
+  onRateLimit?: (info: unknown) => void;
   /**
    * council id / fanout id / autoloop run id / workflow run id. Stamped onto the
    * run-ledger row so a multi-agent run can be reassembled from the ledger.
@@ -854,6 +856,7 @@ export interface StreamCallbacks {
   onText?: (text: string) => void;
   onToolUse?: (event: unknown) => void;
   onToolResult?: (event: unknown) => void;
+  onRateLimit?: (info: unknown) => void;
 }
 
 export interface TurnResult {
