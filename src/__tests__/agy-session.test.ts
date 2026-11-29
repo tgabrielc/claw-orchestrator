@@ -21,7 +21,7 @@ vi.mock('../engine-spawn.js', async (importOriginal) => ({
 }));
 
 // Import after mocking
-const { PersistentAgySession } = await import('../persistent-agy-session.js');
+const { PersistentAgySession, AGY_ARGV_PROMPT_MAX } = await import('../persistent-agy-session.js');
 
 // ─── Mock Process Helper ────────────────────────────────────────────────────
 
@@ -29,7 +29,7 @@ function createMockProcess() {
   const proc = new EventEmitter() as EventEmitter & {
     stdout: Readable & { destroy: ReturnType<typeof vi.fn> };
     stderr: EventEmitter & { destroy: ReturnType<typeof vi.fn> };
-    stdin: { end: ReturnType<typeof vi.fn> };
+    stdin: { end: ReturnType<typeof vi.fn>; on: ReturnType<typeof vi.fn> };
     kill: ReturnType<typeof vi.fn>;
     pid: number;
     exitCode: null;
@@ -39,7 +39,7 @@ function createMockProcess() {
   const stderrEmitter = new EventEmitter() as EventEmitter & { destroy: ReturnType<typeof vi.fn> };
   stderrEmitter.destroy = vi.fn();
   proc.stderr = stderrEmitter;
-  proc.stdin = { end: vi.fn() };
+  proc.stdin = { end: vi.fn(), on: vi.fn() };
   proc.kill = vi.fn();
   proc.pid = 12345;
   proc.exitCode = null;
@@ -654,6 +654,23 @@ describe('PersistentAgySession', () => {
         expect(await promptFor(message)).toBe(message);
       },
     );
+
+    it('sends a prompt too long for a command line on stdin, not argv', async () => {
+      const message = 'x'.repeat(AGY_ARGV_PROMPT_MAX + 1);
+      const session = new PersistentAgySession({ name: 'test', cwd: '/tmp', permissionMode: 'bypassPermissions' });
+      await session.start();
+      const sendPromise = session.send(message, { waitForComplete: true });
+      setTimeout(() => succeedProc(mockProc), 10);
+      await sendPromise;
+      const [, args, opts] = mockSpawn.mock.calls.at(-1)! as [string, string[], { stdio: unknown[] }];
+      expect(args).not.toContain('-p');
+      expect(args.join(' ').length).toBeLessThan(AGY_ARGV_PROMPT_MAX);
+      expect(args[args.indexOf('--input-format') + 1]).toBe('stream-json');
+      expect(opts.stdio[0]).toBe('pipe');
+      const sent = mockProc.stdin.end.mock.calls[0][0] as string;
+      expect(sent.endsWith('\n')).toBe(true);
+      expect(JSON.parse(sent)).toEqual({ event: 'user', message: { content: message } });
+    });
   });
 
   // ─── structured output ──────────────────────────────────────────────────

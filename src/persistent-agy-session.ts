@@ -114,6 +114,15 @@ const AGY_IDLE_WAIT_RE = /agent idle; waiting up to/;
 const AGY_FLAG_LIKE_PROMPT_RE = /^-\S*$/;
 
 /**
+ * Longest prompt passed as `-p`. Windows caps a whole command line at 32,767
+ * characters, so a longer prompt failed the spawn with ENAMETOOLONG before agy
+ * ran. Longer prompts go on stdin as one `--input-format stream-json` message
+ * (`{"event":"user","message":{"content":…}}`, measured on agy 1.5.x); agy runs
+ * that one turn and exits when stdin closes.
+ */
+export const AGY_ARGV_PROMPT_MAX = 8_000;
+
+/**
  * Check a `jsonSchema` the way agy will, so a schema it would refuse fails
  * `start()` once instead of every turn. agy takes a value starting with `{` as
  * inline JSON and anything else as a file path, and exits 1 at startup unless
@@ -271,7 +280,7 @@ export class PersistentAgySession extends BaseOneShotSession {
    *
    * Every session-level flag goes on every turn: each turn is a new process.
    */
-  private _buildArgs(message: string, timeoutMs: number, turnEffort?: EffortLevel): string[] {
+  private _buildArgs(message: string, timeoutMs: number, turnEffort?: EffortLevel): { args: string[]; stdin?: string } {
     // stream-json gives the conversation id up front, progress events while the
     // turn runs, and a final `result` carrying the answer plus real token usage.
     // Before this, the wrapper read plain text, scraped the id out of the log
@@ -280,7 +289,17 @@ export class PersistentAgySession extends BaseOneShotSession {
     // before emitting any event.
     const text = this.options.sandboxMode === 'read-only' ? `${AGY_READ_ONLY_NOTE}\n\n${message}` : message;
     const prompt = AGY_FLAG_LIKE_PROMPT_RE.test(text) ? `${text}\n` : text;
-    const args: string[] = ['-p', prompt, '--output-format', 'stream-json', '--log-file', this._logFile];
+    const stdin =
+      text.length > AGY_ARGV_PROMPT_MAX
+        ? `${JSON.stringify({ event: 'user', message: { content: text } })}\n`
+        : undefined;
+    const args: string[] = [
+      ...(stdin ? ['--input-format', 'stream-json'] : ['-p', prompt]),
+      '--output-format',
+      'stream-json',
+      '--log-file',
+      this._logFile,
+    ];
 
     // Permission mode, always named rather than left to agy's own default: agy
     // 1.5.7 moved that default to Auto, where an LLM reviewer lets commands run
@@ -366,7 +385,7 @@ export class PersistentAgySession extends BaseOneShotSession {
     // so passing this is also what keeps a stuck turn from running forever.
     args.push('--print-timeout', `${agyPrintTimeoutSec(timeoutMs)}s`);
 
-    return args;
+    return { args, stdin };
   }
 
   /**
@@ -462,7 +481,7 @@ export class PersistentAgySession extends BaseOneShotSession {
 
   private _runOnce(message: string, options: SessionSendOptions): Promise<TurnResult> {
     const timeout = options.timeout || 300_000;
-    const args = this._buildArgs(message, timeout, options.effort);
+    const { args, stdin } = this._buildArgs(message, timeout, options.effort);
 
     // The path is stable for the session, so remove the previous turn's file
     // before spawning. If that cannot be proven, do not inspect the file at all:
@@ -501,9 +520,13 @@ export class PersistentAgySession extends BaseOneShotSession {
         launcher: this.options.launcher,
         cwd: this.options.cwd,
         env: { ...process.env, ...agyAutoCompactEnv(this.options.autoCompactWindow) },
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       });
       this.currentProc = proc;
+      if (stdin) {
+        proc.stdin?.on('error', () => {}); // an exit before reading surfaces through 'close'
+        proc.stdin?.end(stdin);
+      }
 
       const timer = setTimeout(() => {
         if (!settled) {
