@@ -478,15 +478,18 @@ export class PersistentAgySession extends BaseOneShotSession {
   }
 
   /**
-   * One turn, continued when a read-only session's turn ended on a refused tool.
+   * One turn, continued when a read-only or accept-edits session's turn ended on a refused tool.
    *
-   * Plan mode refuses shell commands and edits, and agy then ends the turn with
-   * no reply. The conversation is kept, so it is told which tool was refused and
-   * continues from where it stopped, with its file tools — at most
-   * `AGY_READ_ONLY_CONTINUATIONS` times, within the turn's own timeout.
+   * Plan mode refuses shell commands and edits, accept-edits refuses shell commands, and agy
+   * then ends the turn with no reply. The conversation is kept, so it is told which tool was
+   * refused and continues from where it stopped with the tools it still has (nothing is allowed
+   * that was not) — at most `AGY_READ_ONLY_CONTINUATIONS` times, within the turn's own timeout.
+   * Manual sessions are not continued: their refusals are the user's to answer.
    */
   protected async _run(message: string, options: SessionSendOptions): Promise<TurnResult> {
     const deadline = Date.now() + (options.timeout || 300_000);
+    const readOnly = this.options.sandboxMode === 'read-only';
+    const editing = !readOnly && this.options.permissionMode === 'acceptEdits';
     let next = message;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -496,14 +499,17 @@ export class PersistentAgySession extends BaseOneShotSession {
         const room = deadline - Date.now();
         const retry =
           denied !== undefined &&
-          this.options.sandboxMode === 'read-only' &&
+          (readOnly || editing) &&
           !!this.agyConversationId &&
           attempt < AGY_READ_ONLY_CONTINUATIONS &&
           room > 30_000;
         if (!retry) throw err;
         const tools = denied.length ? denied.map((t) => `\`${t}\``).join(', ') : 'the tool you called';
-        next =
-          `${tools} is refused in this read-only session, and that ended your turn without an answer. Continue the ` +
+        next = editing
+          ? `${tools} is refused in this session (it runs no shell commands), and that ended your turn without an ` +
+            'answer. Continue the same task from where you stopped, using only your file tools to read, search and ' +
+            'edit files, and finish with your answer as text.'
+          : `${tools} is refused in this read-only session, and that ended your turn without an answer. Continue the ` +
           'same task from where you stopped, using only view_file, grep_search, list_dir and find_by_name, and give ' +
           'your answer as text.';
       }

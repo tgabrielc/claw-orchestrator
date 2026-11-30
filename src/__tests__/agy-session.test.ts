@@ -1028,6 +1028,49 @@ describe('PersistentAgySession', () => {
       expect(prompt).toContain('using only view_file, grep_search, list_dir and find_by_name');
     });
 
+    it('continues an accept-edits turn that a refused shell command ended empty, without widening its mode', async () => {
+      const session = new PersistentAgySession({
+        name: 'test',
+        cwd: '/tmp',
+        permissionMode: 'acceptEdits',
+        sandboxMode: 'workspace-write',
+      });
+      await session.start();
+      const second = createMockProcess();
+      mockSpawn.mockReturnValueOnce(mockProc).mockReturnValueOnce(second);
+
+      const sendPromise = session.send('restyle the page', { waitForComplete: true, timeout: 120_000 });
+      const logFile = logPathFromSpawn(0);
+      tmpLogs.push(logFile);
+      fs.writeFileSync(
+        logFile,
+        'E0904 tool_confirmation_manager.go:188] mode: soft-denying tool confirmation "Bash"\n',
+      );
+      feedText(
+        mockProc,
+        JSON.stringify({ event: 'init', conversation_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }) + '\n',
+      );
+      setTimeout(() => closeProc(mockProc, 0), 10);
+      for (let i = 0; i < 200 && mockSpawn.mock.calls.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+      feedText(
+        second,
+        JSON.stringify({
+          event: 'result',
+          result: { conversation_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', status: 'SUCCESS', response: 'Done.' },
+        }) + '\n',
+      );
+      setTimeout(() => closeProc(second, 0), 10);
+
+      await expect(sendPromise).resolves.toMatchObject({ text: 'Done.' });
+      const args = mockSpawn.mock.calls[1][1] as string[];
+      expect(args).toEqual(
+        expect.arrayContaining(['--conversation', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', '--mode', 'accept-edits']),
+      );
+      const prompt = args[args.indexOf('-p') + 1];
+      expect(prompt).toContain('`Bash` is refused in this session (it runs no shell commands)');
+      expect(prompt).toContain('using only your file tools');
+    });
+
     it('uses the generic denial diagnosis when the denied tool name is not an identifier', async () => {
       const session = new PersistentAgySession({
         name: 'test',
