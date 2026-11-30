@@ -530,6 +530,13 @@ export interface SessionConfig {
    * compacts between turns, it also applies within a long turn.
    */
   autoCompactWindow?: 'auto' | number;
+  /** agy: a label passed to the CLI as `CLAWO_RUN_TAG`, so MCP servers from agy's own config can tell which run they serve. */
+  runTag?: string;
+  /**
+   * agy, read-only sessions: `plan` (default) runs `--mode plan`; `default` runs agy's Default mode (`--sandbox`,
+   * `agentMode: ""`) with `write_file(*)` and `command(*)` denied, so allowed tools (MCP, web) run instead of a plan.
+   */
+  agyReadOnlyMode?: 'plan' | 'default';
   /** Claude Code: standing instructions for the subagents a session starts (`--append-subagent-system-prompt`). */
   appendSubagentSystemPrompt?: string;
   /**

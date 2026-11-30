@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`runTag` for agy sessions.** The label is set as `CLAWO_RUN_TAG` in agy's environment, so an MCP server from
+  agy's own config (which inherits that environment) can tell which run it serves.
+- **`agyReadOnlyMode: 'default'`.** A read-only agy session can run in Default mode with writes and the shell denied,
+  instead of plan mode, where a headless turn only writes a plan.
+
 ## [7.36.0] - 2026-11-27
 
 ### Added

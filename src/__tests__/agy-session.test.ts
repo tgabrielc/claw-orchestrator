@@ -167,6 +167,43 @@ describe('PersistentAgySession', () => {
       );
     });
 
+    it('passes runTag as CLAWO_RUN_TAG, and refuses a tag that is not a plain label', async () => {
+      const session = new PersistentAgySession({ name: 'tag', cwd: '/tmp', runTag: 'bob-12-ab_CD' } as never);
+      await session.start();
+      const sendPromise = session.send('hello', { waitForComplete: true });
+      setTimeout(() => succeedProc(mockProc), 10);
+      await sendPromise;
+      const env = (mockSpawn.mock.calls[0][2] as { env: Record<string, string> }).env;
+      expect(env.CLAWO_RUN_TAG).toBe('bob-12-ab_CD');
+      expect(() => new PersistentAgySession({ name: 't4', cwd: '/tmp', runTag: '../x' } as never)).toThrow(
+        /runTag must be/,
+      );
+      expect(() => new PersistentAgySession({ name: 't5', cwd: '/tmp', runTag: '' } as never)).toThrow(
+        /runTag must be/,
+      );
+    });
+
+    it('runs a read-only session in Default mode with writes and commands denied when agyReadOnlyMode is default', async () => {
+      const session = new PersistentAgySession({
+        name: 'rod',
+        cwd: '/tmp',
+        sandboxMode: 'read-only',
+        agyReadOnlyMode: 'default',
+        settings: JSON.stringify({ permissions: { allow: ['mcp(bob/x)'], deny: ['mcp(other/*)', 'command(*)'] } }),
+      } as never);
+      await session.start();
+      const sendPromise = session.send('hello', { waitForComplete: true });
+      setTimeout(() => succeedProc(mockProc), 10);
+      await sendPromise;
+      const args = mockSpawn.mock.calls[0][1] as string[];
+      expect(args).toContain('--sandbox');
+      expect(args).not.toContain('--mode');
+      const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+      expect(settings.agentMode).toBe('');
+      expect(settings.permissions.allow).toEqual(['mcp(bob/x)']);
+      expect(settings.permissions.deny).toEqual(['mcp(other/*)', 'command(*)', 'write_file(*)']);
+    });
+
     it('uses plan mode for read-only sessions', async () => {
       const session = new PersistentAgySession({
         name: 'test',

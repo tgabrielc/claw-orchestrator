@@ -209,6 +209,22 @@ export function agyAutoCompactEnv(window: SessionConfig['autoCompactWindow']): R
   return { AGY_CLI_AUTO_COMPACT_OVERRIDE: String(window) };
 }
 
+/**
+ * `runTag` → `CLAWO_RUN_TAG`: a caller's label for this session's turns, so an MCP
+ * server agy starts from its own config (stdio children inherit agy's environment,
+ * measured on 1.5.17) can tell which run it serves. Letters, digits, `_` and `-` only.
+ */
+export function agyRunTagEnv(tag: SessionConfig['runTag']): Record<string, string> {
+  if (tag == null) return {};
+  if (typeof tag !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(tag)) {
+    throw new Error(`runTag must be 1-64 letters, digits, '_' or '-' (got ${JSON.stringify(tag)})`);
+  }
+  return { CLAWO_RUN_TAG: tag };
+}
+
+/** Denies merged into a read-only session's settings in Default mode (`agyReadOnlyMode: 'default'`). */
+export const AGY_READ_ONLY_DENY = ['write_file(*)', 'command(*)'];
+
 export class PersistentAgySession extends BaseOneShotSession {
   /**
    * Antigravity conversation ID for this session. Captured from the agy log
@@ -242,6 +258,7 @@ export class PersistentAgySession extends BaseOneShotSession {
     // ignored: starting a fresh conversation beats resuming a broken one.
     // Refused at start, not at the first turn.
     agyAutoCompactEnv(config.autoCompactWindow);
+    agyRunTagEnv(config.runTag);
     if (isAgyConversationId(config.resumeSessionId)) {
       this.agyConversationId = config.resumeSessionId;
     }
@@ -310,7 +327,15 @@ export class PersistentAgySession extends BaseOneShotSession {
     // ask. bypassPermissions stays the SessionConfig default for headless work.
     const mode = this.options.permissionMode;
     let agentMode: string | undefined;
-    if (this.options.sandboxMode === 'read-only') {
+    let readOnlyDeny: string[] | undefined;
+    if (this.options.sandboxMode === 'read-only' && this.options.agyReadOnlyMode === 'default') {
+      // Plan mode makes a headless agy write a plan instead of acting (measured on 1.5.17: it would not call an
+      // allowed MCP tool). Default mode acts, and these denies keep it read-only: in Default mode agy writes and
+      // edits workspace files without asking unless write_file is denied, and command(*) refuses the shell.
+      args.push('--sandbox');
+      agentMode = '';
+      readOnlyDeny = AGY_READ_ONLY_DENY;
+    } else if (this.options.sandboxMode === 'read-only') {
       args.push('--mode', 'plan');
     } else if (mode === 'bypassPermissions' || this.options.dangerouslySkipPermissions) {
       args.push('--dangerously-skip-permissions');
@@ -365,7 +390,7 @@ export class PersistentAgySession extends BaseOneShotSession {
 
     // agy 1.4.12 takes the same `settings` value as Claude Code: inline JSON or a
     // file path, applied to this run only and never saved.
-    const settings = this._settingsArg(agentMode);
+    const settings = this._settingsArg(agentMode, readOnlyDeny);
     if (settings) args.push('--settings', settings);
 
     // agy enforces the schema on the turn's final result.
@@ -395,7 +420,7 @@ export class PersistentAgySession extends BaseOneShotSession {
    * beside them. Settings that cannot be read as a JSON object fail the turn:
    * running without the mode would quietly widen what the session may do.
    */
-  private _settingsArg(agentMode: string | undefined): string | undefined {
+  private _settingsArg(agentMode: string | undefined, deny?: string[]): string | undefined {
     const given = this.options.settings;
     if (agentMode === undefined) return given;
     let base: Record<string, unknown> = {};
@@ -415,7 +440,13 @@ export class PersistentAgySession extends BaseOneShotSession {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw refused;
       base = parsed as Record<string, unknown>;
     }
-    return JSON.stringify({ ...base, agentMode });
+    if (!deny) return JSON.stringify({ ...base, agentMode });
+    const perms = (base.permissions && typeof base.permissions === 'object' ? base.permissions : {}) as Record<
+      string,
+      unknown
+    >;
+    const denied = Array.isArray(perms.deny) ? (perms.deny as unknown[]) : [];
+    return JSON.stringify({ ...base, agentMode, permissions: { ...perms, deny: [...new Set([...denied, ...deny])] } });
   }
 
   /**
@@ -519,7 +550,11 @@ export class PersistentAgySession extends BaseOneShotSession {
       const proc = spawnEngine(this.engineBin, args, {
         launcher: this.options.launcher,
         cwd: this.options.cwd,
-        env: { ...process.env, ...agyAutoCompactEnv(this.options.autoCompactWindow) },
+        env: {
+          ...process.env,
+          ...agyAutoCompactEnv(this.options.autoCompactWindow),
+          ...agyRunTagEnv(this.options.runTag),
+        },
         stdio: [stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       });
       this.currentProc = proc;

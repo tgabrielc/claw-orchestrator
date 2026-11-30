@@ -321,6 +321,13 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.17
   at which agy compacts the conversation, at least 100000; `auto` leaves agy's own threshold. Measured on 1.5.16 in
   print mode: a window of 110000 compacted a conversation of two 65K-token messages on the second turn, and a
   window smaller than the message failed the turn.
+- `agyReadOnlyMode: 'default'` keeps a read-only session read-only in agy's Default mode instead of plan mode:
+  `--sandbox`, `agentMode: ""`, and `write_file(*)` plus `command(*)` merged into the settings' deny list. Measured on
+  1.5.17: a headless plan-mode turn writes a plan instead of calling an allowed MCP tool; Default mode calls it, writes
+  and edits workspace files unless `write_file(*)` is denied (then both are refused), and keeps web search.
+- `runTag` → the `CLAWO_RUN_TAG` environment variable: a plain label (1-64 letters, digits, `_`, `-`). agy starts
+  the MCP servers of its own config as children that inherit its environment (measured on 1.5.17), so such a server
+  can tell which run it serves.
 - Session options passed on every turn (each turn is a new process):
   - `jsonSchema` → `--json-schema`. agy enforces it on the turn's final result,
     returning the JSON as the reply text and the parsed value as `structured_output`

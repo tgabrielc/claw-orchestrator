@@ -220,6 +220,17 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
     description:
       "The engine's own auto-compaction window, `auto` or a token count of at least 100000: claude `--autocompact`, agy `AGY_CLI_AUTO_COMPACT_OVERRIDE`. Applies within a turn, unlike autoCompactPercent.",
   },
+  runTag: {
+    type: 'string',
+    description:
+      "agy only: a label (1-64 letters, digits, `_`, `-`) set as `CLAWO_RUN_TAG` in the CLI environment, so an MCP server from agy's own config can tell which run it serves.",
+  },
+  agyReadOnlyMode: {
+    type: 'string',
+    enum: ['plan', 'default'],
+    description:
+      "agy, read-only sessions: `plan` (the default) runs `--mode plan`, where a headless turn writes a plan instead of acting; `default` runs agy's Default mode with `write_file(*)` and `command(*)` denied, so allowed MCP and web tools run.",
+  },
   appendSubagentSystemPrompt: {
     type: 'string',
     description:
@@ -237,7 +248,9 @@ export const SESSION_START_PROPERTIES: Record<string, Record<string, unknown>> =
   },
   codexConfig: {
     type: 'object',
-    additionalProperties: { anyOf: [{ type: ['string', 'number', 'boolean'] }, { type: 'array', items: { type: 'string' } }] },
+    additionalProperties: {
+      anyOf: [{ type: ['string', 'number', 'boolean'] }, { type: 'array', items: { type: 'string' } }],
+    },
     description:
       'codex and codex-app: config overrides, each as `-c key=value` (TOML values; strings are quoted, string arrays become TOML arrays). sandbox_mode, approval_policy, approvals_reviewer and model_reasoning_effort are refused (the wrapper sets them). Overrides such as notify or mcp_servers can run commands.',
   },
