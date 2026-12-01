@@ -66,6 +66,8 @@ interface AgyStreamEvent {
     step_index?: number;
     state?: string;
     step_type?: string;
+    /** A piece of the agent's own text on an `agent_response` step, streamed while ACTIVE (1.5.x). */
+    text_delta?: string;
     usage?: AgyUsage;
     /** Present on every step that calls a tool: `{ name, parameters, output }`. */
     tool_info?: unknown;
@@ -510,8 +512,8 @@ export class PersistentAgySession extends BaseOneShotSession {
             'answer. Continue the same task from where you stopped, using only your file tools to read, search and ' +
             'edit files, and finish with your answer as text.'
           : `${tools} is refused in this read-only session, and that ended your turn without an answer. Continue the ` +
-          'same task from where you stopped, using only view_file, grep_search, list_dir and find_by_name, and give ' +
-          'your answer as text.';
+            'same task from where you stopped, using only view_file, grep_search, list_dir and find_by_name, and give ' +
+            'your answer as text.';
       }
     }
   }
@@ -532,6 +534,7 @@ export class PersistentAgySession extends BaseOneShotSession {
 
     return new Promise<TurnResult>((resolve, reject) => {
       let resultText = '';
+      let streamedText = false; // the agent's text came as `text_delta` pieces
       let stderr = '';
       let settled = false;
       let turnUsage: AgyUsage | undefined;
@@ -617,6 +620,23 @@ export class PersistentAgySession extends BaseOneShotSession {
           this.agyConversationId = evt.conversation_id;
         }
         const step = evt.event === 'step_update' ? evt.step_update : undefined;
+        // The agent's own text streams as `text_delta` on its `agent_response`
+        // steps, between tool steps (agy 1.5.x): forward it as it comes, so a
+        // caller sees "I will read a.txt" before the read, not only at the end.
+        if (
+          step?.step_type === 'agent_response' &&
+          typeof step.text_delta === 'string' &&
+          step.text_delta &&
+          (!step.conversation_id || !this.agyConversationId || step.conversation_id === this.agyConversationId)
+        ) {
+          streamedText = true;
+          try {
+            options.callbacks?.onText?.(step.text_delta);
+          } catch {
+            /* user callback */
+          }
+          this.emit(SESSION_EVENT.TEXT, step.text_delta);
+        }
         if (step?.step_type === 'agent_response' && step.usage) {
           // A subagent's steps belong to a conversation of its own.
           const own =
@@ -656,12 +676,15 @@ export class PersistentAgySession extends BaseOneShotSession {
                 : r.response;
           if (typeof reply === 'string') {
             resultText = reply;
-            try {
-              options.callbacks?.onText?.(reply);
-            } catch {
-              /* user callback */
+            // already streamed delta by delta: the reply is that same text again
+            if (!streamedText) {
+              try {
+                options.callbacks?.onText?.(reply);
+              } catch {
+                /* user callback */
+              }
+              this.emit(SESSION_EVENT.TEXT, reply);
             }
-            this.emit(SESSION_EVENT.TEXT, reply);
           }
           if (r.usage) turnUsage = r.usage;
           // Only a non-SUCCESS status is recorded, and it is sticky on purpose: a later

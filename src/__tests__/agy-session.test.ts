@@ -760,6 +760,64 @@ describe('PersistentAgySession', () => {
     const stepLine = (step: Record<string, unknown>) =>
       JSON.stringify({ event: 'step_update', step_update: { conversation_id: CONV, ...step } }) + '\n';
 
+    // Shapes from a real agy 1.5.x turn: the agent's text streams as `text_delta`
+    // on agent_response steps between tool steps; `result.response` repeats it all.
+    it('streams the agent text as it comes, in order with tool calls, and not twice', async () => {
+      const session = new PersistentAgySession({ name: 'test', cwd: '/tmp', permissionMode: 'bypassPermissions' });
+      await session.start();
+      const seen: string[] = [];
+      const sendPromise = session.send('read a.txt', {
+        waitForComplete: true,
+        callbacks: {
+          onText: (t: string) => seen.push(`text:${t}`),
+          onToolUse: (e: Record<string, unknown>) => seen.push(`tool:${(e.tool as { name: string }).name}`),
+        },
+      });
+      setTimeout(() => {
+        feedText(mockProc, JSON.stringify({ event: 'init', conversation_id: CONV }) + '\n');
+        feedText(
+          mockProc,
+          stepLine({ step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'I will read ' }),
+        );
+        feedText(
+          mockProc,
+          stepLine({ step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: 'a.txt.\n' }),
+        );
+        const tool = { name: 'read_file', parameters: { Path: 'a.txt' } };
+        feedText(
+          mockProc,
+          stepLine({ step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'read_file', tool_info: tool }),
+        );
+        feedText(
+          mockProc,
+          stepLine({ step_index: 3, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'It says hello.' }),
+        );
+        // a subagent's text is its own conversation's, never this turn's
+        feedText(
+          mockProc,
+          stepLine({
+            conversation_id: 'other',
+            step_index: 0,
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            text_delta: 'sub',
+          }),
+        );
+        feedText(
+          mockProc,
+          JSON.stringify({
+            event: 'result',
+            result: { conversation_id: CONV, status: 'SUCCESS', response: 'I will read a.txt.\nIt says hello.' },
+          }) + '\n',
+        );
+        setTimeout(() => closeProc(mockProc, 0), 10);
+      }, 10);
+      const result = await sendPromise;
+      if (!('text' in result)) throw new Error('expected a completed turn');
+      expect(seen).toEqual(['text:I will read ', 'text:a.txt.\n', 'tool:read_file', 'text:It says hello.']);
+      expect(result.text).toBe('I will read a.txt.\nIt says hello.');
+    });
+
     // Shapes from a real agy 1.5.13 turn: a tool step is reported ACTIVE, then
     // DONE with the same step_index and its output.
     it('counts each tool step once, whether reported once or twice', async () => {
