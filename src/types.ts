@@ -864,6 +864,8 @@ export interface StreamCallbacks {
   onToolUse?: (event: unknown) => void;
   onToolResult?: (event: unknown) => void;
   onRateLimit?: (info: unknown) => void;
+  /** Claude only: system frames (init, api_retry, compact_boundary, model_refusal_fallback) of the running turn. */
+  onSystem?: (event: unknown) => void;
 }
 
 export interface TurnResult {

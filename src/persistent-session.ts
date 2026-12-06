@@ -752,6 +752,18 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
             ((event as Record<string, unknown>).error_category as string) ||
             String((event as Record<string, unknown>).error_status || 'unknown');
         }
+        if (
+          event.subtype === 'init' ||
+          event.subtype === 'api_retry' ||
+          event.subtype === 'compact_boundary' ||
+          event.subtype === 'model_refusal_fallback'
+        ) {
+          try {
+            this._streamCallbacks?.onSystem?.(event);
+          } catch (err) {
+            this.emit(SESSION_EVENT.LOG, `[stream callback error] onSystem: ${(err as Error).message}`);
+          }
+        }
         this.emit(SESSION_EVENT.SYSTEM, event);
         break;
 
