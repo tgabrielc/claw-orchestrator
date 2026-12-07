@@ -6,7 +6,7 @@
  */
 
 import { ChildProcess } from 'node:child_process';
-import { spawnEngine } from './engine-spawn.js';
+import { killEngineTree, spawnEngine } from './engine-spawn.js';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import * as readline from 'node:readline';
@@ -1324,39 +1324,28 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       this._rl = null;
     }
     if (this.proc) {
-      const pid = this.proc.pid!;
-      this.proc.stdin?.end();
-      this.proc.stdout?.destroy();
-      this.proc.stderr?.destroy();
-      try {
-        process.kill(-pid, 'SIGTERM');
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') {
-          this.emit(SESSION_EVENT.LOG, `[stop] kill(-${pid}, SIGTERM) failed: ${(err as Error).message}`);
-        }
-        try {
-          this.proc.kill('SIGTERM');
-        } catch (innerErr) {
-          if ((innerErr as NodeJS.ErrnoException).code !== 'ESRCH') {
-            this.emit(SESSION_EVENT.LOG, `[stop] proc.kill(SIGTERM) failed: ${(innerErr as Error).message}`);
-          }
-        }
-      }
       const p = this.proc;
-      const sigkillTimer = setTimeout(() => {
-        try {
-          process.kill(-pid, 'SIGKILL');
-        } catch {
-          /* ESRCH expected — process already gone */
-        }
-        try {
-          p.kill('SIGKILL');
-        } catch {
-          /* ESRCH expected */
-        }
-      }, STOP_SIGKILL_DELAY_MS);
-      // Don't keep the event loop alive just for the force-kill fallback.
-      sigkillTimer.unref();
+      const pid = p.pid;
+      p.stdin?.end();
+      p.stdout?.destroy();
+      p.stderr?.destroy();
+      killEngineTree(p);
+      if (process.platform !== 'win32' && pid) {
+        const sigkillTimer = setTimeout(() => {
+          try {
+            process.kill(-pid, 'SIGKILL');
+          } catch {
+            /* ESRCH expected — process already gone */
+          }
+          try {
+            p.kill('SIGKILL');
+          } catch {
+            /* ESRCH expected */
+          }
+        }, STOP_SIGKILL_DELAY_MS);
+        // Don't keep the event loop alive just for the force-kill fallback.
+        sigkillTimer.unref();
+      }
       this.proc = null;
     }
     this._isReady = false;
