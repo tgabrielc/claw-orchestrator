@@ -1558,6 +1558,9 @@ export class SessionManager {
           onRateLimit: (info: unknown) => {
             safe(() => options.onRateLimit?.(info));
           },
+          onSystem: (event: unknown) => {
+            safe(() => options.onEvent?.({ ...(event as object), type: 'system' } as StreamEvent));
+          },
         };
       }
 

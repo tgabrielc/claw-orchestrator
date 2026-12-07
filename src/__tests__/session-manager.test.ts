@@ -670,6 +670,28 @@ describe('SessionManager', () => {
       expect(events.length).toBe(3);
     });
 
+    it('forwards system events (api_retry, compact_boundary) to onEvent', async () => {
+      await mgr.startSession({ name: 'sys-test', cwd: '/tmp' });
+      const events: Array<Record<string, unknown>> = [];
+      const mock = lastMock();
+      mock.send = async (message, options) => {
+        mock.sendCalls.push({ message, options });
+        options?.callbacks?.onSystem?.({ type: 'system', subtype: 'api_retry', attempt: 1 });
+        options?.callbacks?.onSystem?.({ type: 'system', subtype: 'compact_boundary' });
+        return { text: 'done', event: { type: 'result' } };
+      };
+      await mgr.sendMessage('sys-test', 'test', {
+        onEvent: (e) => {
+          events.push(e as Record<string, unknown>);
+          throw new Error('consumer bug');
+        },
+      });
+      expect(events.map((e) => [e.type, e.subtype])).toEqual([
+        ['system', 'api_retry'],
+        ['system', 'compact_boundary'],
+      ]);
+    });
+
     it('serializes concurrent sendMessage calls on the same session', async () => {
       // Two concurrent sends on the same session must NOT interleave —
       // PersistentClaudeSession's _streamCallbacks and TURN_COMPLETE listener
