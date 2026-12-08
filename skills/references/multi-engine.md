@@ -709,6 +709,12 @@ argument with a newline or an unbalanced double quote is refused before spawning
 so an engine that takes its prompt on the command line needs a launcher that is a
 real executable.
 
+A launcher that runs the engine as another account (another OS user) also needs
+the files a turn passes through the file system in a folder both accounts reach:
+set `CLAWO_TMPDIR` in the server's environment. Codex's `--output-last-message`
+and `--output-schema` files and agy's `--log-file` go there instead of the OS temp
+folder; it is read on every turn.
+
 ## ISession Interface
 
 All engines implement `ISession`, making them interchangeable at the `SessionManager` level:

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`CLAWO_TMPDIR`.** Codex's last-message and schema files and agy's log go to this folder when it is set, so an
+  engine run as another account through a `launcher` can write them and the server can read them back.
 - **`runTag` for agy sessions.** The label is set as `CLAWO_RUN_TAG` in agy's environment, so an MCP server from
   agy's own config (which inherits that environment) can tell which run it serves.
 - **`agyReadOnlyMode: 'default'`.** A read-only agy session can run in Default mode with writes and the shell denied,

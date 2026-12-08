@@ -11,7 +11,7 @@ import * as os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { withoutServerCredential } from './kernel/secrets.js';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { execEngine, killEngineTree, spawnEngine } from './engine-spawn.js';
+import { engineTmpDir, execEngine, killEngineTree, spawnEngine } from './engine-spawn.js';
 
 import * as http from 'node:http';
 import { createRequire } from 'node:module';
@@ -3172,7 +3172,7 @@ export class SessionManager {
     prompt: string | undefined,
     opts: { cwd?: string; timeout: number; maxBuffer: number },
   ): Promise<{ stdout: string; stderr: string; lastMessage?: string }> {
-    const lastMessagePath = path.join(os.tmpdir(), `clawo-codex-last-${process.pid}-${randomUUID()}.txt`);
+    const lastMessagePath = path.join(engineTmpDir(), `clawo-codex-last-${process.pid}-${randomUUID()}.txt`);
     const argv = [...args, '--output-last-message', lastMessagePath, ...(prompt !== undefined ? ['-'] : [])];
     const takeLastMessage = (): string | undefined => {
       try {

@@ -29,9 +29,8 @@
  * nothing on stderr. Treat a wrong model as a failed turn, not a quiet swap.
  */
 
-import { spawnEngine } from './engine-spawn.js';
+import { engineTmpDir, spawnEngine } from './engine-spawn.js';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 
 import type { EffortLevel, SessionConfig, SessionSendOptions, StreamEvent, TurnResult } from './types.js';
@@ -288,7 +287,7 @@ export class PersistentAgySession extends BaseOneShotSession {
    * stop() can clean it up.
    */
   private get _logFile(): string {
-    return path.join(os.tmpdir(), `agy-${this.sessionId}.log`);
+    return path.join(engineTmpDir(), `agy-${this.sessionId}.log`);
   }
 
   /**

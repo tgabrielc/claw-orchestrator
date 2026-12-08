@@ -16,7 +16,7 @@
  *     continues the new thread.
  */
 
-import { killEngineTree, spawnEngine } from './engine-spawn.js';
+import { engineTmpDir, killEngineTree, spawnEngine } from './engine-spawn.js';
 import {
   writeFileSync,
   unlinkSync,
@@ -27,7 +27,7 @@ import {
   readSync,
   closeSync,
 } from 'node:fs';
-import { tmpdir, homedir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import type {
@@ -461,7 +461,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
   private _ensureSchemaFile(): string | undefined {
     if (!this.options.jsonSchema) return undefined;
     if (this._schemaFilePath) return this._schemaFilePath;
-    const path = join(tmpdir(), `claw-codex-schema-${this.sessionId}-${Date.now()}.json`);
+    const path = join(engineTmpDir(), `claw-codex-schema-${this.sessionId}-${Date.now()}.json`);
     writeFileSync(path, this.options.jsonSchema, 'utf8');
     this._schemaFilePath = path;
     return path;
@@ -486,7 +486,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
     this._readRollout();
     const imagesBefore = this._generatedImages();
     const lastMessagePath = join(
-      tmpdir(),
+      engineTmpDir(),
       `claw-codex-last-${this.sessionId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`,
     );
     const args = this._buildArgs(options.images, lastMessagePath);

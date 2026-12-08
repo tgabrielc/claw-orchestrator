@@ -32,6 +32,7 @@ import crossSpawn from 'cross-spawn';
 import { statSync } from 'node:fs';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { execFileSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { withoutServerCredential } from './kernel/secrets.js';
 
 /** Extensions CreateProcess runs directly — everything else needs cmd.exe. */
@@ -245,6 +246,16 @@ export class EngineProcessSet {
       child.once('close', onClose);
     });
   }
+}
+
+/**
+ * Where files an engine reads or writes for one turn go (Codex's last message and
+ * schema, agy's log). `CLAWO_TMPDIR` names a folder both this process and the
+ * engine can reach, for an engine run as another account through a `launcher`;
+ * otherwise the OS temp folder. Read on every call.
+ */
+export function engineTmpDir(): string {
+  return process.env.CLAWO_TMPDIR || tmpdir();
 }
 
 /** The environment an engine runs with: the given one (or the server's), minus the server's credential, PWD at cwd. */

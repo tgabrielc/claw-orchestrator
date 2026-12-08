@@ -11,7 +11,7 @@ import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const mockSpawn = vi.fn();
 vi.mock('../engine-spawn.js', async (importOriginal) => ({
@@ -1051,5 +1051,37 @@ describe('PersistentCodexSession — codex 0.171 flags', () => {
     // 89,436 - 59,445 = 29,991 → 12% of 258,400, not 35% from the whole total.
     expect(session.getStats().contextPercent).toBe(12);
     session.stop();
+  });
+});
+
+// ─── CLAWO_TMPDIR: turn files where an engine run as another account can reach them ──
+
+describe('PersistentCodexSession — CLAWO_TMPDIR', () => {
+  it('puts the last-message file in CLAWO_TMPDIR when it is set', async () => {
+    const shared = mkdtempSync(join(tmpdir(), 'clawo-shared-'));
+    process.env.CLAWO_TMPDIR = shared;
+    process.env.CODEX_HOME = codexHome;
+    const mockProc = createMockProcess();
+    mockSpawn.mockReset();
+    mockSpawn.mockReturnValue(mockProc);
+    try {
+      const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
+      await session.start();
+      const p = session.send('hi', { waitForComplete: true });
+      setTimeout(() => {
+        const out = lastMessagePath(mockSpawn.mock.calls[0][1] as string[])!;
+        expect(dirname(out)).toBe(shared);
+        writeFileSync(out, 'hi');
+        mockProc.stdout.push(JSON.stringify({ type: 'thread.started', thread_id: 'thread-tmp' }) + '\n');
+        mockProc.stdout.push(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1 } }) + '\n');
+        mockProc.stdout.push(null);
+        mockProc.emit('close', 0);
+      }, 10);
+      const result = (await p) as { text: string };
+      expect(result.text).toBe('hi');
+    } finally {
+      delete process.env.CLAWO_TMPDIR;
+      rmSync(shared, { recursive: true, force: true });
+    }
   });
 });
