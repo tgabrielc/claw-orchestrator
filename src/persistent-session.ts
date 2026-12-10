@@ -1338,11 +1338,13 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     this.emit(SESSION_EVENT.RESUMED, { sessionId: this.sessionId });
   }
 
-  stop(): void {
+  /** Settles once the CLI's process tree has been ended (taskkill finished on Windows). */
+  stop(): Promise<void> {
     this._fireHook('onStop', { cost: this.getCost(), stats: this.getStats() });
-    this._endProcess();
+    const ended = this._endProcess();
     this._isPaused = false;
     this.emit(SESSION_EVENT.CLOSE, 143);
+    return ended;
   }
 
   /**
@@ -1365,7 +1367,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
   }
 
   /** End the CLI process and drop its credential file; the session object stays usable. */
-  private _endProcess(): void {
+  private _endProcess(): Promise<void> {
     this.removeAccountSettings();
     if (this._rl) {
       this._rl.close();
@@ -1377,7 +1379,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       p.stdin?.end();
       p.stdout?.destroy();
       p.stderr?.destroy();
-      killEngineTree(p);
+      const ended = killEngineTree(p);
       if (process.platform !== 'win32' && pid) {
         const sigkillTimer = setTimeout(() => {
           try {
@@ -1395,9 +1397,13 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         sigkillTimer.unref();
       }
       this.proc = null;
+      this._isReady = false;
+      this._turnOpen = false;
+      return ended;
     }
     this._isReady = false;
     this._turnOpen = false;
+    return Promise.resolve();
   }
 
   // ─── Private ─────────────────────────────────────────────────────────────

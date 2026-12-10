@@ -31,7 +31,7 @@
 import crossSpawn from 'cross-spawn';
 import { statSync } from 'node:fs';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
-import { execFileSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { execFile, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { withoutServerCredential } from './kernel/secrets.js';
 
@@ -113,29 +113,36 @@ function prepareArgs(bin: string, args: string[], env: NodeJS.ProcessEnv, cwd: s
 /**
  * End an engine process and everything it started. On Windows `kill` ends only
  * the process it is given — for an npm shim that is `cmd.exe`, and the engine
- * under it keeps running — so `taskkill /T` takes the tree. It is synchronous
- * and bounded, so a hung taskkill cannot stall the event loop.
+ * under it keeps running — so `taskkill /T` takes the tree. taskkill runs
+ * without blocking the event loop and is bounded; the promise settles when it
+ * has finished (never rejects), so a caller that removes the engine's files
+ * next can wait for the tree to let go of them.
  */
-export function killEngineTree(child: ChildProcess): void {
+export function killEngineTree(child: ChildProcess): Promise<void> {
   // taskkill does not set `child.killed`, so record the request here.
   terminationRequested.add(child);
-  try {
-    if (process.platform === 'win32' && child.pid) {
-      try {
-        execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
-          stdio: 'ignore',
-          timeout: 5_000,
-          windowsHide: true,
-        });
-        return;
-      } catch {
-        /* fall through to a plain kill */
-      }
+  const plainKill = () => {
+    try {
+      signalEngineGroup(child, 'SIGTERM');
+    } catch {
+      // Already exited.
     }
-    signalEngineGroup(child, 'SIGTERM');
-  } catch {
-    // Already exited.
+  };
+  if (process.platform !== 'win32' || !child.pid) {
+    plainKill();
+    return Promise.resolve();
   }
+  return new Promise((resolve) => {
+    try {
+      execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { timeout: 5_000, windowsHide: true }, (err) => {
+        if (err) plainKill();
+        resolve();
+      });
+    } catch {
+      plainKill();
+      resolve();
+    }
+  });
 }
 
 /**
@@ -224,8 +231,10 @@ export class EngineProcessSet {
   }
 
   /** Ask every tracked process that has not been asked yet to stop. */
-  killAll(): void {
-    for (const child of this.live) if (!this.isStopping(child)) killEngineTree(child);
+  killAll(): Promise<void> {
+    const kills: Promise<void>[] = [];
+    for (const child of this.live) if (!this.isStopping(child)) kills.push(killEngineTree(child));
+    return Promise.all(kills).then(() => undefined);
   }
 
   private isStopping(child: ChildProcess): boolean {

@@ -394,12 +394,12 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
    * effort, and it never throws: OpenCode 1 has no flag that keeps a session
    * off disk, and an OpenCode 2 session is only archived (`--archived`).
    */
-  override stop(): void {
-    super.stop();
+  override stop(): Promise<void> {
+    const ended = super.stop();
     try {
       const id = this.opencodeSessionId;
-      if (!id || !this._ownsSession || !this._ephemeral || pendingDeletes.has(id)) return;
-      if (!/^ses[\w-]*$/.test(id)) return;
+      if (!id || !this._ownsSession || !this._ephemeral || pendingDeletes.has(id)) return ended;
+      if (!/^ses[\w-]*$/.test(id)) return ended;
       this._ownsSession = false;
       const bin = this.engineBin;
       const v2 = this._v2;
@@ -415,6 +415,7 @@ export class PersistentOpencodeSession extends BaseOneShotSession {
     } catch {
       // stop() must not throw.
     }
+    return ended;
   }
 
   protected override _cleanupProc(): void {

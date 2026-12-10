@@ -1736,7 +1736,7 @@ describe('PersistentAgySession', () => {
       session.send('hello', { waitForComplete: false });
       const logFile = logPathFromSpawn();
       fs.writeFileSync(logFile, 'leftover log\n');
-      session.stop();
+      await session.stop(); // the log goes once the process tree has ended
 
       expect(mockProc.kill).toHaveBeenCalledWith('SIGTERM');
       expect(session.isReady).toBe(false);

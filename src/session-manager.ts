@@ -2249,7 +2249,7 @@ export class SessionManager {
 
   async stopSession(name: string, opts: { keepPersisted?: boolean } = {}): Promise<void> {
     const managed = this._getSession(name);
-    managed.session.stop();
+    const ended = managed.session.stop();
     this._removeSession(name);
     // Remove PID tracking
     this._forgetPid(name);
@@ -2265,6 +2265,8 @@ export class SessionManager {
       // the name is a different one and must not receive it.
       this._inbox.clear(name);
     }
+    // Last, so the bookkeeping above never waits: the caller can remove the session's files once this settles.
+    await ended;
   }
 
   hasSession(name: string): boolean {
@@ -2382,8 +2384,10 @@ export class SessionManager {
     }
 
     const oldConfig = { ...managed.config };
-    managed.session.stop();
+    const ended = managed.session.stop();
     this._removeSession(name);
+    // The same conversation starts again: let the old process let go of it first.
+    await ended;
 
     try {
       return await this.startSession({
@@ -2650,8 +2654,10 @@ export class SessionManager {
       if (newDisallowed) newDisallowed = newDisallowed.filter((t) => !removeSet.has(t));
     }
 
-    managed.session.stop();
+    const ended = managed.session.stop();
     this._removeSession(name);
+    // The same conversation starts again: let the old process let go of it first.
+    await ended;
 
     try {
       return await this.startSession({
@@ -2909,14 +2915,17 @@ export class SessionManager {
     // its three persistent agents. One teardown path for every mode.
     if (this._kernel) await this._kernel.shutdown();
     // Stop all sessions
+    const ending: Array<void | Promise<void>> = [];
     for (const [name, managed] of this.sessions) {
       try {
-        managed.session.stop();
+        ending.push(managed.session.stop());
       } catch {
         // Best-effort — session may already be dead; must not block cleanup
       }
       this.logger.info(`Stopped session: ${name}`);
     }
+    // Each kill is bounded (taskkill 5 s) and never rejects.
+    await Promise.all(ending);
     this.sessions.clear();
     for (const adapter of this._claudeGoals.values()) adapter.detach();
     this._claudeGoals.clear();

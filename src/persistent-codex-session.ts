@@ -565,16 +565,21 @@ export class PersistentCodexSession extends BaseOneShotSession {
     return path;
   }
 
-  protected override _cleanupProc(): void {
-    if (this._schemaFilePath) {
+  protected override _cleanupProc(): Promise<void> | void {
+    const ended = super._cleanupProc();
+    const schema = this._schemaFilePath;
+    if (!schema) return ended;
+    this._schemaFilePath = undefined;
+    // After the process has let go of it (Windows refuses to remove an open file).
+    const remove = () => {
       try {
-        unlinkSync(this._schemaFilePath);
+        unlinkSync(schema);
       } catch {
         // Already gone / never written — nothing to clean.
       }
-      this._schemaFilePath = undefined;
-    }
-    super._cleanupProc();
+    };
+    if (!ended) return remove();
+    return ended.then(remove);
   }
 
   protected _run(message: string, options: SessionSendOptions): Promise<TurnResult> {

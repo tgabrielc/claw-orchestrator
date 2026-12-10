@@ -436,13 +436,15 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
 
   // ── stop() ─────────────────────────────────────────────────────────────
 
-  stop(): void {
-    this._cleanupProc();
+  /** Settles once the engine's process tree has been ended (taskkill finished on Windows). */
+  stop(): Promise<void> {
+    const ended = this._cleanupProc();
     // Also reaches a timed-out turn's process that the adapter no longer holds.
-    this._engineProcs.killAll();
+    const rest = this._engineProcs.killAll();
     this._isReady = false;
     this._isPaused = false;
     this.emit(SESSION_EVENT.CLOSE, 143);
+    return Promise.all([ended, rest]).then(() => undefined);
   }
 
   /**
@@ -456,10 +458,11 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
   }
 
   /** Override in subclasses that need extra cleanup (readline, stream destroy). */
-  protected _cleanupProc(): void {
+  protected _cleanupProc(): Promise<void> | void {
     if (this.currentProc) {
-      killEngineTree(this.currentProc);
+      const ended = killEngineTree(this.currentProc);
       this.currentProc = null;
+      return ended;
     }
   }
 

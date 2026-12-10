@@ -878,9 +878,9 @@ export class PersistentAgySession extends BaseOneShotSession {
     return getModelPricing(this._baseModel(this.options.model), this.engineCfg.defaultModel);
   }
 
-  /** Clean up the per-session log file along with the base teardown. */
-  stop(): void {
-    super.stop();
+  /** Clean up the per-session log file along with the base teardown, once agy has let go of it. */
+  async stop(): Promise<void> {
+    await super.stop();
     try {
       fs.unlinkSync(this._logFile);
     } catch {
