@@ -146,6 +146,16 @@ export class PersistentCodexSession extends BaseOneShotSession {
    */
   private _prevCumulativeIn?: number;
 
+  /**
+   * The thread's cumulative usage before this session's first turn, for a resumed or forked
+   * thread (read from the rollout). `turn.completed` reports the whole thread, so the session's
+   * stats are those totals minus this baseline: otherwise a new session resuming a long thread
+   * bills every earlier turn again as its own.
+   */
+  private _usageBaseline?: { in: number; cached: number; out: number };
+  /** Started on an existing thread (resume or fork): its first turn's totals include earlier turns. */
+  private _resumedThread = false;
+
   /** Guards the rollout lookup so it runs at most once per session. */
   private _rolloutRead = false;
 
@@ -173,6 +183,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
       engineDisplayName: 'Codex',
     });
     if (config.resumeSessionId && !/^codex-\d+-/.test(config.resumeSessionId)) {
+      this._resumedThread = true;
       if (config.forkSession) this._forkSourceId = config.resumeSessionId;
       else this.codexThreadId = config.resumeSessionId;
     }
@@ -259,9 +270,24 @@ export class PersistentCodexSession extends BaseOneShotSession {
         const totals = text.match(/"total_token_usage":\s*\{[^}]*\}/g);
         const last = totals?.[totals.length - 1];
         if (last) {
-          const parsed = JSON.parse(`{${last}}`) as { total_token_usage?: { input_tokens?: number } };
-          const seed = parsed.total_token_usage?.input_tokens;
-          if (typeof seed === 'number') this._prevCumulativeIn = seed;
+          const parsed = JSON.parse(`{${last}}`) as {
+            total_token_usage?: {
+              input_tokens?: number;
+              cached_input_tokens?: number;
+              output_tokens?: number;
+              reasoning_output_tokens?: number;
+            };
+          };
+          const t = parsed.total_token_usage;
+          const seed = t?.input_tokens;
+          if (typeof seed === 'number') {
+            this._prevCumulativeIn = seed;
+            this._usageBaseline = {
+              in: seed,
+              cached: t?.cached_input_tokens ?? 0,
+              out: (t?.output_tokens ?? 0) + (t?.reasoning_output_tokens ?? 0),
+            };
+          }
         }
       }
     } catch {
@@ -725,9 +751,16 @@ export class PersistentCodexSession extends BaseOneShotSession {
           const cumulativeIn = lastUsage.input_tokens ?? 0;
           this._reportTurnInputTokens(cumulativeIn - (this._prevCumulativeIn ?? 0));
           this._prevCumulativeIn = cumulativeIn;
-          this._stats.tokensIn = cumulativeIn;
-          this._stats.tokensOut = (lastUsage.output_tokens ?? 0) + (lastUsage.reasoning_output_tokens ?? 0);
-          this._stats.cachedTokens = lastUsage.cached_input_tokens ?? 0;
+          // A resumed or forked thread with no rollout to read has no baseline: its figures include the
+          // earlier turns, so the turn is marked estimated rather than passed off as this session's own.
+          const base = this._usageBaseline ?? { in: 0, cached: 0, out: 0 };
+          if (!this._usageBaseline && this._resumedThread) this._markTurnEstimated();
+          this._stats.tokensIn = Math.max(0, cumulativeIn - base.in);
+          this._stats.tokensOut = Math.max(
+            0,
+            (lastUsage.output_tokens ?? 0) + (lastUsage.reasoning_output_tokens ?? 0) - base.out,
+          );
+          this._stats.cachedTokens = Math.max(0, (lastUsage.cached_input_tokens ?? 0) - base.cached);
         }
         this._updateCost();
         // A fresh session has no rollout to read until its first turn has

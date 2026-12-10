@@ -656,6 +656,53 @@ describe('PersistentCodexSession', () => {
     session.stop();
   });
 
+  // `turn.completed` reports the whole thread. A new session resuming a long
+  // thread used to bill every earlier turn again as its own.
+  it("counts only its own share of a resumed thread's usage", async () => {
+    const total = {
+      input_tokens: 100_000,
+      cached_input_tokens: 80_000,
+      output_tokens: 1_500,
+      reasoning_output_tokens: 500,
+    };
+    writeRollout('thread-share', [
+      JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: total } } }),
+    ]);
+    const run = async (resumeSessionId: string) => {
+      mockProc = createMockProcess();
+      mockSpawn.mockReturnValue(mockProc);
+      const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp', resumeSessionId });
+      await session.start();
+      const p = session.send('hi', { waitForComplete: true });
+      setTimeout(() => {
+        mockProc.stdout.push(
+          JSON.stringify({
+            type: 'turn.completed',
+            usage: {
+              input_tokens: 130_000,
+              cached_input_tokens: 108_000,
+              output_tokens: 2_000,
+              reasoning_output_tokens: 500,
+            },
+          }) + '\n',
+        );
+        mockProc.stdout.push(null);
+        mockProc.emit('close', 0);
+      }, 10);
+      await p;
+      const stats = session.getStats();
+      session.stop();
+      return stats;
+    };
+    const own = await run('thread-share');
+    expect([own.tokensIn, own.cachedTokens, own.tokensOut]).toEqual([30_000, 28_000, 500]);
+    expect(own.tokensEstimated).toBeFalsy();
+    // no rollout to read: the totals stand, marked as an estimate
+    const blind = await run('thread-no-rollout');
+    expect(blind.tokensIn).toBe(130_000);
+    expect(blind.tokensEstimated).toBe(true);
+  });
+
   // A caller tells a resumed thread whose prompt cache went cold from its first
   // request: each request's own usage, from the rollout lines this turn added.
   it("reports each request of a resumed thread's turn (onRequestUsage), not the earlier turns'", async () => {
