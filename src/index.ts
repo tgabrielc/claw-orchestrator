@@ -48,6 +48,7 @@ import { AUTOLOOP_TIMEOUT_SCHEMA, validateAutoloopTimeoutConfig } from './autolo
 
 export { SessionManager } from './session-manager.js';
 export { type FailureKind, limitKind } from './failure-kind.js';
+export { isTestPath } from './verify/protected-tests.js';
 export { PersistentClaudeSession } from './persistent-session.js';
 export { BaseOneShotSession, type OneShotEngineConfig } from './base-oneshot-session.js';
 export { PersistentCodexSession } from './persistent-codex-session.js';

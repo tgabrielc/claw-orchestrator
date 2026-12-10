@@ -703,7 +703,7 @@ export interface SendOptions {
   /**
    * Images to attach to this message: absolute paths of PNG, JPEG, GIF or WebP
    * files of at most 20 MB, under the session's directory, an `addDir`, or the
-   * temp directory. Taken by claude, codex, codex-app, grok and opencode; any
+   * temp directory. Taken by claude, codex, codex-app, agy (as files it opens), grok and opencode; any
    * other engine refuses the turn rather than send it without them.
    */
   images?: string[];
