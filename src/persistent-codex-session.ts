@@ -301,6 +301,55 @@ export class PersistentCodexSession extends BaseOneShotSession {
     }
   }
 
+  /** Where this thread's rollout ends now: the turn about to run appends after it. */
+  private _rolloutMark(): { path?: string; size: number } {
+    if (!this._rolloutPath) return { size: 0 };
+    let fd: number | undefined;
+    try {
+      fd = openSync(this._rolloutPath, 'r');
+      return { path: this._rolloutPath, size: fstatSync(fd).size };
+    } catch {
+      return { size: 0 };
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+
+  /**
+   * Each request of the turn just ended, from the `token_count` entries its rollout gained since `mark`
+   * (`last_token_usage`, whose `input_tokens` includes the cached reads). A fresh thread's rollout is all
+   * this turn's. A fork's first turn is skipped: its rollout is a new file that may start with the source's entries.
+   */
+  private _reportRequests(callbacks: SessionSendOptions['callbacks'], mark: { path?: string; size: number }): void {
+    if (!callbacks?.onRequestUsage || !this._rolloutPath) return;
+    if (mark.path && mark.path !== this._rolloutPath) return;
+    let fd: number | undefined;
+    try {
+      fd = openSync(this._rolloutPath, 'r');
+      const len = Math.min(fstatSync(fd).size - mark.size, 4 * 1024 * 1024);
+      if (len <= 0) return;
+      const buf = Buffer.alloc(len);
+      readSync(fd, buf, 0, len, mark.size);
+      for (const m of buf.toString('utf8').match(/"last_token_usage":\s*\{[^}]*\}/g) ?? []) {
+        const u = (
+          JSON.parse(`{${m}}`) as { last_token_usage?: { input_tokens?: number; cached_input_tokens?: number } }
+        ).last_token_usage;
+        const read = u?.cached_input_tokens ?? 0;
+        const prompt = u?.input_tokens ?? 0;
+        if (prompt <= 0) continue;
+        try {
+          callbacks.onRequestUsage({ input: Math.max(0, prompt - read), cacheRead: read });
+        } catch {
+          /* user callback */
+        }
+      }
+    } catch {
+      /* best effort: no report is no claim */
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+
   /**
    * Files Codex's built-in image generation has saved for this thread.
    *
@@ -484,6 +533,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
     // cumulative total as of the *previous* turn, and this turn is about to
     // append its own to the same file.
     this._readRollout();
+    const rolloutMark = this._rolloutMark();
     const imagesBefore = this._generatedImages();
     const lastMessagePath = join(
       engineTmpDir(),
@@ -686,6 +736,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
         // The context is the turn's last request, which only the rollout records.
         const lastRequestPrompt = this._lastRequestPrompt();
         if (lastRequestPrompt !== undefined) this._reportTurnInputTokens(lastRequestPrompt);
+        this._reportRequests(options.callbacks, rolloutMark);
         // The answer alone when codex wrote it; every message of the turn when it
         // did not (a failed turn, or an older codex).
         const text = takeLastMessage() ?? assistantText;

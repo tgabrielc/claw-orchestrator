@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Per-request prompt usage (`onRequestUsage`, `request_usage` events).** Claude, Codex and agy report each model
+  request's prompt: tokens not read from the cache (writes included) and tokens read from it. `sendMessage`'s
+  `onEvent` gets them as `{ type: 'request_usage', input, cacheRead, cacheWrite? }`, so a caller can see a resumed
+  conversation whose prompt cache had gone cold. Claude reports at each `message_start`, agy per `agent_response`
+  step, Codex at the turn's end from the `token_count` entries its rollout gained (a fork's first turn: none).
 - **`CLAWO_TMPDIR`.** Codex's last-message and schema files and agy's log go to this folder when it is set, so an
   engine run as another account through a `launcher` can write them and the server can read them back.
 - **`runTag` for agy sessions.** The label is set as `CLAWO_RUN_TAG` in agy's environment, so an MCP server from

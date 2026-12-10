@@ -540,6 +540,7 @@ export class PersistentAgySession extends BaseOneShotSession {
       // Prompt of the turn's latest request. `result.usage` sums every request
       // of the turn, so it is the turn's spend, not the context's size.
       let lastRequestPrompt = 0;
+      const usageSteps = new Set<string>();
       let turnStatus: string | undefined;
       // agy reports a rejected invocation (bad model/effort pair, unknown slug)
       // as a stream-json result event carrying `error`, and prints nothing on
@@ -643,6 +644,19 @@ export class PersistentAgySession extends BaseOneShotSession {
           // `input_tokens` leaves the cached reads out; the prompt is both.
           const prompt = (step.usage.input_tokens ?? 0) + (step.usage.cache_read_tokens ?? 0);
           if (own && prompt > 0) lastRequestPrompt = prompt;
+          // A step updates as it streams: its prompt is reported once (onRequestUsage).
+          const key = `${step.conversation_id ?? ''}#${step.step_index ?? ''}`;
+          if (prompt > 0 && !usageSteps.has(key)) {
+            usageSteps.add(key);
+            try {
+              options.callbacks?.onRequestUsage?.({
+                input: step.usage.input_tokens ?? 0,
+                cacheRead: step.usage.cache_read_tokens ?? 0,
+              });
+            } catch {
+              /* user callback */
+            }
+          }
         }
         // A tool call, or a delegation to a subagent, including the tool steps
         // a subagent streams from its own conversation.

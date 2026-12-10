@@ -818,6 +818,43 @@ describe('PersistentAgySession', () => {
       expect(result.text).toBe('I will read a.txt.\nIt says hello.');
     });
 
+    // agy's `input_tokens` leaves out `cache_read_tokens`; a step updates as it streams.
+    it("reports each agent_response step's prompt once (onRequestUsage)", async () => {
+      const session = new PersistentAgySession({ name: 'test', cwd: '/tmp', permissionMode: 'bypassPermissions' });
+      await session.start();
+      const seen: unknown[] = [];
+      const sendPromise = session.send('hi', {
+        waitForComplete: true,
+        callbacks: { onRequestUsage: (u) => seen.push(u) },
+      });
+      const usage = { input_tokens: 30_000, cache_read_tokens: 4_000, output_tokens: 5 };
+      setTimeout(() => {
+        feedText(mockProc, JSON.stringify({ event: 'init', conversation_id: CONV }) + '\n');
+        feedText(mockProc, stepLine({ step_index: 1, state: 'ACTIVE', step_type: 'agent_response', usage }));
+        feedText(mockProc, stepLine({ step_index: 1, state: 'DONE', step_type: 'agent_response', usage }));
+        feedText(
+          mockProc,
+          stepLine({
+            step_index: 3,
+            state: 'DONE',
+            step_type: 'agent_response',
+            usage: { input_tokens: 600, cache_read_tokens: 34_000 },
+          }),
+        );
+        feedText(
+          mockProc,
+          JSON.stringify({ event: 'result', result: { conversation_id: CONV, status: 'SUCCESS', response: 'ok' } }) +
+            '\n',
+        );
+        setTimeout(() => closeProc(mockProc, 0), 10);
+      }, 10);
+      await sendPromise;
+      expect(seen).toEqual([
+        { input: 30_000, cacheRead: 4_000 },
+        { input: 600, cacheRead: 34_000 },
+      ]);
+    });
+
     // Shapes from a real agy 1.5.13 turn: a tool step is reported ACTIVE, then
     // DONE with the same step_index and its output.
     it('counts each tool step once, whether reported once or twice', async () => {

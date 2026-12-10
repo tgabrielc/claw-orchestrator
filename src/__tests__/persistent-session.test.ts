@@ -967,6 +967,20 @@ describe('PersistentClaudeSession', () => {
       expect(session.stats.cachedTokens).toBe(47_371);
     });
 
+    it("reports each request's prompt at its message_start (onRequestUsage), cache writes included in input", () => {
+      const seen: unknown[] = [];
+      session['_streamCallbacks'] = { onRequestUsage: (u) => seen.push(u) };
+      const start = (usage?: Record<string, number>) =>
+        emit({ type: 'stream_event', event: { type: 'message_start', message: usage ? { usage } : {} } });
+      start({ input_tokens: 3, cache_read_input_tokens: 18_000, cache_creation_input_tokens: 60_000 });
+      start({ input_tokens: 2, cache_read_input_tokens: 78_000, cache_creation_input_tokens: 400 });
+      start();
+      expect(seen).toEqual([
+        { input: 60_003, cacheRead: 18_000, cacheWrite: 60_000 },
+        { input: 402, cacheRead: 78_000, cacheWrite: 400 },
+      ]);
+    });
+
     it('keeps every message of a multi-message turn, without counting any twice', () => {
       // Two assistant messages (one tool round), then the turn total.
       emit({ type: 'stream_event', event: { type: 'message_start' } });

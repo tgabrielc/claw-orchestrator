@@ -866,6 +866,20 @@ export interface StreamCallbacks {
   onRateLimit?: (info: unknown) => void;
   /** Claude only: system frames (init, api_retry, compact_boundary, model_refusal_fallback) of the running turn. */
   onSystem?: (event: unknown) => void;
+  /**
+   * One model request's prompt, as the engine reported it (`claude`: each message's `message_start`; `codex`: each
+   * `token_count` its rollout gained during the turn, at the turn's end; `agy`: each `agent_response` step). A caller
+   * can tell a resumed conversation whose prompt cache had gone cold from its first request.
+   */
+  onRequestUsage?: (usage: RequestUsage) => void;
+}
+
+/** A model request's prompt tokens: `input` not read from the cache (cache writes included), `cacheRead` read from it. */
+export interface RequestUsage {
+  input: number;
+  cacheRead: number;
+  /** Of `input`, written to the cache, where the engine reports it (`claude`). */
+  cacheWrite?: number;
 }
 
 export interface TurnResult {

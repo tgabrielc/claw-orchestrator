@@ -339,7 +339,10 @@ describe('PersistentCodexSession', () => {
     expect(a2).toContain('approval_policy="on-request"');
     session.stop();
 
-    for (const [opts, thread] of [[{ permissionMode: 'auto', sandboxMode: 'read-only' }, 't-ro'], [{}, 't-plain']] as const) {
+    for (const [opts, thread] of [
+      [{ permissionMode: 'auto', sandboxMode: 'read-only' }, 't-ro'],
+      [{}, 't-plain'],
+    ] as const) {
       const proc = createMockProcess();
       mockSpawn.mockReturnValue(proc);
       const s = new PersistentCodexSession({ name: 'test', cwd: '/tmp', ...opts });
@@ -650,6 +653,37 @@ describe('PersistentCodexSession', () => {
     // 63,000 / 258,400 = 24%, where the turn's sum read 95%. Spend is still the sum.
     expect(session.getStats().contextPercent).toBe(24);
     expect(session.getStats().tokensIn).toBe(246_000);
+    session.stop();
+  });
+
+  // A caller tells a resumed thread whose prompt cache went cold from its first
+  // request: each request's own usage, from the rollout lines this turn added.
+  it("reports each request of a resumed thread's turn (onRequestUsage), not the earlier turns'", async () => {
+    const tokenCount = (input: number, cached: number) =>
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: { last_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: 10 } },
+        },
+      });
+    const old = [JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }), tokenCount(9_000, 8_000)];
+    writeRollout('thread-usage', old);
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp', resumeSessionId: 'thread-usage' });
+    await session.start();
+    const seen: unknown[] = [];
+    const p = session.send('hi', { waitForComplete: true, callbacks: { onRequestUsage: (u) => seen.push(u) } });
+    setTimeout(() => {
+      writeRollout('thread-usage', [...old, tokenCount(40_000, 2_000), tokenCount(41_000, 40_500)]);
+      mockProc.stdout.push(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 90_000 } }) + '\n');
+      mockProc.stdout.push(null);
+      mockProc.emit('close', 0);
+    }, 10);
+    await p;
+    expect(seen).toEqual([
+      { input: 38_000, cacheRead: 2_000 },
+      { input: 500, cacheRead: 40_500 },
+    ]);
     session.stop();
   });
 

@@ -241,6 +241,7 @@ import {
   type AgentInfo,
   type SkillInfo,
   type RuleInfo,
+  type RequestUsage,
   type StreamEvent,
   type ISession,
   type CouncilConfig,
@@ -1560,6 +1561,9 @@ export class SessionManager {
           },
           onSystem: (event: unknown) => {
             safe(() => options.onEvent?.({ ...(event as object), type: 'system' } as StreamEvent));
+          },
+          onRequestUsage: (usage: RequestUsage) => {
+            safe(() => options.onEvent?.({ type: 'request_usage', ...usage } as StreamEvent));
           },
         };
       }

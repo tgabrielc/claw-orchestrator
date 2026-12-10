@@ -778,6 +778,23 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
           // zero. Reset the per-message baseline so the next delta is measured
           // against this message, not the previous one.
           this._msgProvisional = { in: 0, out: 0, cacheRead: 0, cacheCreate: 0, cacheCreate1h: 0 };
+          // The request's prompt is known at its start: report it (onRequestUsage) before any of its output.
+          const usage = ((inner as Record<string, unknown>).message as Record<string, unknown> | undefined)?.usage as
+            | Record<string, unknown>
+            | undefined;
+          if (usage) {
+            const n = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+            const write = n(usage.cache_creation_input_tokens);
+            try {
+              this._streamCallbacks?.onRequestUsage?.({
+                input: n(usage.input_tokens) + write,
+                cacheRead: n(usage.cache_read_input_tokens),
+                cacheWrite: write,
+              });
+            } catch (err) {
+              this.emit(SESSION_EVENT.LOG, `[stream callback error] onRequestUsage: ${(err as Error).message}`);
+            }
+          }
         } else if (innerType === 'content_block_delta') {
           // No tool_use handling on `content_block_start`: the same block arrives
           // again, with the same id and its full input, as an `assistant` event
