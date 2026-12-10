@@ -614,6 +614,10 @@ export interface SessionStats {
   tokensIn: number;
   tokensOut: number;
   cachedTokens: number;
+  /** Prompt tokens written to the cache, where the engine reports them apart from `tokensIn` (`claude`). */
+  cacheCreationTokens?: number;
+  /** Whether `tokensIn` already holds the cached reads (`codex`, `codex-app`) or leaves them out. */
+  inputIncludesCachedTokens?: boolean;
   costUsd: number;
   isReady: boolean;
   startTime: string | null;
@@ -807,7 +811,17 @@ export interface SendResult {
    * over the session, so it cannot say what one turn cost. Measured inside the per-session send
    * chain, so a send queued behind another is not charged for it.
    */
-  usage?: { tokensIn: number; tokensOut: number; costUsd: number };
+  usage?: {
+    tokensIn: number;
+    tokensOut: number;
+    costUsd: number;
+    /** Prompt tokens read from the cache this send (inside `tokensIn` on `codex`, apart from it elsewhere). */
+    cachedTokens?: number;
+    /** Prompt tokens written to the cache this send, where the engine reports them (`claude`). */
+    cacheCreationTokens?: number;
+    /** Prompt tokens not read from the cache (cache writes apart), the same measure on every engine. */
+    uncachedIn?: number;
+  };
 }
 
 export interface GeneratedImage {

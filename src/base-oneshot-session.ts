@@ -324,6 +324,8 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
       tokensIn: this._stats.tokensIn,
       tokensOut: this._stats.tokensOut,
       cachedTokens: this._stats.cachedTokens,
+      cacheCreationTokens: this._stats.cacheCreationTokens,
+      inputIncludesCachedTokens: this.engineCfg.inputIncludesCachedTokens !== false,
       costUsd: Math.round(this._stats.costUsd * 10000) / 10000,
       isReady: this._isReady,
       startTime: this._startTime,

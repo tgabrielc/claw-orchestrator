@@ -838,6 +838,7 @@ export class PersistentCodexAppServerSession extends EventEmitter implements ISe
       tokensIn: this._stats.tokensIn,
       tokensOut: this._stats.tokensOut,
       cachedTokens: this._stats.cachedTokens,
+      inputIncludesCachedTokens: true,
       costUsd: Math.round(this._stats.costUsd * 10000) / 10000,
       isReady: this._isReady,
       startTime: this._startTime,

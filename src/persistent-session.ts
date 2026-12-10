@@ -1238,9 +1238,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       tokensIn: this.stats.tokensIn,
       tokensOut: this.stats.tokensOut,
       cachedTokens: this.stats.cachedTokens,
-      // Not in SessionStats: only the goal adapter reads it, to count a goal's
-      // tokens without the cached conversation every turn re-reads.
+      // The goal adapter reads it to count a goal's tokens without the cached
+      // conversation every turn re-reads; sendMessage reports its per-send share.
       cacheCreationTokens: this.stats.cacheCreationTokens,
+      inputIncludesCachedTokens: false,
       costUsd: Math.round(this.stats.costUsd * 10000) / 10000,
       isReady: this._isReady,
       startTime: this.stats.startTime,
@@ -1289,7 +1290,10 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
     const isAlias = !!bare && resolveAlias(bare) !== bare;
     const model = (isAlias ? this._engineModel : undefined) || configured || this._engineModel;
     const pricing = this._pricing(model);
-    const nonCachedIn = Math.max(0, this.stats.tokensIn - this.stats.cachedTokens);
+    // Claude's `input_tokens` already leaves out the cached reads; cache writes are priced as in _updateCost.
+    const cacheCreate5h = Math.max(0, this.stats.cacheCreationTokens - this.stats.cacheCreation1hTokens);
+    const inputCost =
+      ((this.stats.tokensIn + cacheCreate5h * 1.25 + this.stats.cacheCreation1hTokens * 2) / 1_000_000) * pricing.input;
     return {
       model: model || 'default',
       tokensIn: this.stats.tokensIn,
@@ -1297,7 +1301,7 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
       cachedTokens: this.stats.cachedTokens,
       pricing: { inputPer1M: pricing.input, outputPer1M: pricing.output, cachedPer1M: pricing.cached },
       breakdown: {
-        inputCost: (nonCachedIn / 1_000_000) * pricing.input,
+        inputCost,
         cachedCost: (this.stats.cachedTokens / 1_000_000) * (pricing.cached ?? 0),
         outputCost: (this.stats.tokensOut / 1_000_000) * pricing.output,
       },

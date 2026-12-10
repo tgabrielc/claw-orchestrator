@@ -42,6 +42,9 @@ class CostingSession extends EventEmitter implements ISession {
   failNext?: string;
   /** USD added by each completed turn. */
   costPerTurn = 0.5;
+  /** Cached reads per turn, inside tokensIn (codex) when cachedInInput. */
+  cachedPerTurn = 0;
+  cachedInInput = false;
   /** Engine-side turns per send — claude counts one per tool-result batch. */
   turnsPerSend = 1;
   model = 'mock-model';
@@ -90,7 +93,8 @@ class CostingSession extends EventEmitter implements ISession {
       toolErrors: 0,
       tokensIn: this.turns * 100,
       tokensOut: this.turns * 40,
-      cachedTokens: 0,
+      cachedTokens: this.turns * this.cachedPerTurn,
+      inputIncludesCachedTokens: this.cachedInInput,
       costUsd: this.costUsd,
       isReady: true,
       startTime: new Date().toISOString(),
@@ -199,11 +203,35 @@ describe('run ledger integration', () => {
     const results = await Promise.all([mgr.sendMessage('usage-a', 'first'), mgr.sendMessage('usage-a', 'second')]);
     const third = await mgr.sendMessage('usage-a', 'third');
 
-    expect([...results, third].map((r) => r.usage)).toEqual([
-      { tokensIn: 100, tokensOut: 40, costUsd: 0.5 },
-      { tokensIn: 100, tokensOut: 40, costUsd: 0.5 },
-      { tokensIn: 100, tokensOut: 40, costUsd: 0.5 },
-    ]);
+    const one = {
+      tokensIn: 100,
+      tokensOut: 40,
+      costUsd: 0.5,
+      cachedTokens: 0,
+      cacheCreationTokens: 0,
+      uncachedIn: 100,
+    };
+    expect([...results, third].map((r) => r.usage)).toEqual([one, one, one]);
+    await mgr.shutdown();
+  });
+
+  it("reports each send's cache reads, and the uncached input the same way on every engine", async () => {
+    const mgr = makeManager();
+    await mgr.startSession({ name: 'usage-c', engine: 'codex', cwd: tmpDir });
+    const engine = engines.at(-1)!;
+    engine.cachedPerTurn = 70;
+    engine.cachedInInput = true; // codex counts cached reads inside tokensIn
+    expect((await mgr.sendMessage('usage-c', 'hi')).usage).toMatchObject({
+      tokensIn: 100,
+      cachedTokens: 70,
+      uncachedIn: 30,
+    });
+    engine.cachedInInput = false; // claude and agy leave them out
+    expect((await mgr.sendMessage('usage-c', 'hi')).usage).toMatchObject({
+      tokensIn: 100,
+      cachedTokens: 70,
+      uncachedIn: 100,
+    });
     await mgr.shutdown();
   });
 

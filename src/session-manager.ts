@@ -1588,10 +1588,15 @@ export class SessionManager {
           result = await managed.session.send(outgoing, sendOpts);
         }
         const after = this._statsSnapshot(managed);
+        const tokensIn = Math.max(0, after.tokensIn - ledgerBefore.tokensIn);
+        const cachedTokens = Math.max(0, after.cachedTokens - ledgerBefore.cachedTokens);
         const usage = {
-          tokensIn: Math.max(0, after.tokensIn - ledgerBefore.tokensIn),
+          tokensIn,
           tokensOut: Math.max(0, after.tokensOut - ledgerBefore.tokensOut),
           costUsd: Math.max(0, after.costUsd - ledgerBefore.costUsd),
+          cachedTokens,
+          cacheCreationTokens: Math.max(0, after.cacheCreationTokens - ledgerBefore.cacheCreationTokens),
+          uncachedIn: after.inputIncludesCachedTokens ? Math.max(0, tokensIn - cachedTokens) : tokensIn,
         };
 
         // Update the resume-capable session ID if available (skip disk persist
@@ -1783,6 +1788,8 @@ export class SessionManager {
     tokensIn: number;
     tokensOut: number;
     cachedTokens: number;
+    cacheCreationTokens: number;
+    inputIncludesCachedTokens: boolean;
     toolCalls: number;
     toolErrors: number;
     costUsd: number;
@@ -1794,6 +1801,8 @@ export class SessionManager {
       tokensIn: 0,
       tokensOut: 0,
       cachedTokens: 0,
+      cacheCreationTokens: 0,
+      inputIncludesCachedTokens: false,
       toolCalls: 0,
       toolErrors: 0,
       costUsd: 0,
@@ -1807,6 +1816,8 @@ export class SessionManager {
         tokensIn: st.tokensIn || 0,
         tokensOut: st.tokensOut || 0,
         cachedTokens: st.cachedTokens || 0,
+        cacheCreationTokens: st.cacheCreationTokens || 0,
+        inputIncludesCachedTokens: st.inputIncludesCachedTokens === true,
         toolCalls: st.toolCalls || 0,
         toolErrors: st.toolErrors || 0,
         costUsd: this._spentUsd(managed),
