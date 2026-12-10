@@ -216,6 +216,53 @@ describe('Circuit Breaker', () => {
     const claudeBreaker = breakers.claude as Record<string, unknown>;
     expect(claudeBreaker.failures).toBe(1);
   });
+
+  it("marks the breaker's refusal engineBackoff", async () => {
+    failNext = true;
+    for (let i = 0; i < 3; i++) await expect(manager.startSession({ name: `k-${i}`, cwd: '/tmp' })).rejects.toThrow();
+    await expect(manager.startSession({ name: 'k-blocked', cwd: '/tmp' })).rejects.toMatchObject({
+      kind: 'engineBackoff',
+    });
+  });
+
+  it('marks a full house sessionsFull, and waitForSlot resolves when a session leaves', async () => {
+    const small = new SessionManager({ maxConcurrentSessions: 1 });
+    patchCreateSession(small);
+    try {
+      await small.startSession({ name: 'only', cwd: '/tmp' });
+      await expect(small.startSession({ name: 'extra', cwd: '/tmp' })).rejects.toMatchObject({ kind: 'sessionsFull' });
+      const aborted = new AbortController();
+      const gaveUp = small.waitForSlot(aborted.signal);
+      aborted.abort();
+      expect(await gaveUp).toBe(false);
+      const freed = small.waitForSlot();
+      await small.stopSession('only');
+      expect(await freed).toBe(true);
+      expect(await small.waitForSlot()).toBe(true); // free already: at once
+    } finally {
+      await small.shutdown();
+    }
+  });
+
+  it('marks a send the account refused as limit, thrown or resolved, and leaves other errors unmarked', async () => {
+    await manager.startSession({ name: 'lim', cwd: '/tmp' });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const session = (manager as any).sessions.get('lim').session as MockSession;
+    session.send = async () => {
+      throw new Error('429 Too Many Requests');
+    };
+    await expect(manager.sendMessage('lim', 'hi')).rejects.toMatchObject({ kind: 'limit' });
+    session.send = async () => {
+      throw new Error('disk on fire');
+    };
+    const other = await manager.sendMessage('lim', 'hi').catch((e: Error & { kind?: string }) => e);
+    expect((other as Error & { kind?: string }).kind).toBeUndefined();
+    session.send = async () => ({
+      text: "You've hit your usage limit",
+      event: { type: 'result', is_error: true, result: "You've hit your usage limit" },
+    });
+    expect(await manager.sendMessage('lim', 'hi')).toMatchObject({ errorKind: 'limit' });
+  });
 });
 
 describe('Rate Limiter (unit logic)', () => {

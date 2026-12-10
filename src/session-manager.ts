@@ -268,6 +268,7 @@ import { Council } from './council.js';
 import { Fanout, type FanoutConfig, type FanoutSession, type FanoutAgentSpec } from './fanout.js';
 import { AutoloopRunner, type AutoloopInputSnapshot } from './autoloop/runner.js';
 import { boundedErrorReason, sanitizeSecrets } from './sanitize.js';
+import { limitKind, withKind } from './failure-kind.js';
 import { ClaudeAgentDispatcher, type ClaudeAgentDispatcherConfig } from './autoloop/dispatcher.js';
 import type { AutoloopRoleBinding, AutoloopRoleBindings, AutoloopState, PushPolicy } from './autoloop/types.js';
 import {
@@ -1141,6 +1142,8 @@ export class SessionManager {
    * a fan-out's agents — passed it, and the cap limited nothing.
    */
   private _startsInFlight = 0;
+  /** Callers of waitForSlot(), woken when a session leaves or a start gives its slot back. */
+  private _slotWaiters = new Set<() => void>();
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
   private pluginConfig: PluginConfig;
   private persistedSessions: Map<string, PersistedSession>;
@@ -1279,12 +1282,41 @@ export class SessionManager {
     return Math.max(0, this.pluginConfig.maxConcurrentSessions - this.sessions.size - this._startsInFlight);
   }
 
+  /**
+   * Resolves true once a session slot is free (at once when one is), false when `signal` aborts first.
+   * A free slot is not reserved: a start that loses the race throws `sessionsFull` again.
+   */
+  waitForSlot(signal?: AbortSignal): Promise<boolean> {
+    return new Promise((resolve) => {
+      if (signal?.aborted) return resolve(false);
+      if (this.freeSessionSlots() > 0) return resolve(true);
+      const done = (ok: boolean) => {
+        this._slotWaiters.delete(wake);
+        signal?.removeEventListener('abort', abort);
+        resolve(ok);
+      };
+      const wake = () => {
+        if (this.freeSessionSlots() > 0) done(true);
+      };
+      const abort = () => done(false);
+      this._slotWaiters.add(wake);
+      signal?.addEventListener('abort', abort, { once: true });
+    });
+  }
+
+  private _slotFreed(): void {
+    for (const wake of [...this._slotWaiters]) wake();
+  }
+
   private async _doStartSession(
     name: string,
     config: Partial<SessionConfig> & { name?: string },
   ): Promise<SessionInfo> {
     if (this.freeSessionSlots() === 0) {
-      throw new Error(`Max concurrent sessions (${this.pluginConfig.maxConcurrentSessions}) reached`);
+      throw withKind(
+        new Error(`Max concurrent sessions (${this.pluginConfig.maxConcurrentSessions}) reached`),
+        'sessionsFull',
+      );
     }
     this._startsInFlight++;
     let reserved = true;
@@ -1294,6 +1326,7 @@ export class SessionManager {
       if (reserved) {
         reserved = false;
         this._startsInFlight--;
+        queueMicrotask(() => this._slotFreed());
       }
     };
     try {
@@ -1372,7 +1405,11 @@ export class SessionManager {
     fullConfig.engine = engine;
 
     // Circuit breaker — reject early if engine is in backoff
-    this._circuitBreaker.check(engine);
+    try {
+      this._circuitBreaker.check(engine);
+    } catch (err) {
+      throw withKind(err, 'engineBackoff');
+    }
 
     // The Claude account the session runs under, resolved before anything spawns:
     // a missing credential fails the start instead of falling back to another login.
@@ -1649,6 +1686,7 @@ export class SessionManager {
             output: result.text,
             sessionId: this._managedResumeId(managed),
             error: turnError,
+            ...(turnError && limitKind(turnError) ? { errorKind: limitKind(turnError) } : {}),
             events: [],
             usage,
             ...(permissionDenials.length ? { permissionDenials } : {}),
@@ -1659,7 +1697,7 @@ export class SessionManager {
         return { output: '', sessionId: this._managedResumeId(managed), events: [], usage };
       } catch (err) {
         turnError = (err as Error).message;
-        throw err;
+        throw withKind(err, limitKind(turnError));
       } finally {
         this._recordRunTurn(name, managed, ledgerBefore, startedAt, turnError, options.parentRunId, {
           nodeKind: options.nodeKind,
@@ -1877,7 +1915,7 @@ export class SessionManager {
     const isAlias = !!bare && resolveAlias(bare) !== bare;
     const model = (isAlias ? this._reportedModel(managed) : undefined) || configured || this._reportedModel(managed);
     if (model) row.model = model;
-    if (error) row.error = error.slice(0, 500);
+    if (error) row.error = sanitizeSecrets(error).slice(0, 500);
     if (after.refusalFallbacks > before.refusalFallbacks) {
       const fallback = managed.session.getStats().lastRefusalFallback;
       if (fallback) row.refusalFallback = fallback;
@@ -3440,7 +3478,7 @@ export class SessionManager {
       ok: !error,
     };
     if (billedModel) row.model = billedModel;
-    if (error) row.error = error.slice(0, 500);
+    if (error) row.error = sanitizeSecrets(error).slice(0, 500);
     const repoLang = this._repoLang(cwd);
     if (repoLang) row.repoLang = repoLang;
     appendRunRow(row, this.logger);
@@ -3785,6 +3823,7 @@ export class SessionManager {
     this._claudeGoals.get(name)?.detach();
     this._claudeGoals.delete(name);
     this.sessions.delete(name);
+    this._slotFreed();
   }
 
   private _forgetPid(name: string): void {

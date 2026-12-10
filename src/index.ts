@@ -47,6 +47,7 @@ import { AUTOLOOP_TIMEOUT_SCHEMA, validateAutoloopTimeoutConfig } from './autolo
 // ─── Standalone Export ───────────────────────────────────────────────────────
 
 export { SessionManager } from './session-manager.js';
+export { type FailureKind, limitKind } from './failure-kind.js';
 export { PersistentClaudeSession } from './persistent-session.js';
 export { BaseOneShotSession, type OneShotEngineConfig } from './base-oneshot-session.js';
 export { PersistentCodexSession } from './persistent-codex-session.js';

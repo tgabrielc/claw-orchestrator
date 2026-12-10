@@ -5,6 +5,7 @@
 // Re-export model types and functions from centralized registry
 import type { ModelPricing, ProviderName, ModelDef } from './models.js';
 import { getAliases } from './models.js';
+import type { FailureKind } from './failure-kind.js';
 export type { ModelPricing, ProviderName, ModelDef };
 export {
   getModelPricing,
@@ -785,6 +786,8 @@ export interface SendResult {
   output: string;
   sessionId?: string;
   error?: string;
+  /** `limit` when `error` says the account refused the turn. A thrown send error carries the same as `kind`. */
+  errorKind?: FailureKind;
   events: StreamEvent[];
   /**
    * Tool calls the engine blocked during this turn. Present only when there was
