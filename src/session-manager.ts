@@ -37,7 +37,7 @@ function getPluginVersion(): string {
 
 // ─── Persistence ─────────────────────────────────────────────────────────────
 
-// CLAWO_SESSIONS_DIR relocates the file, so tests never touch the real one.
+// CLAWO_SESSIONS_DIR relocates the file and the PID file beside it, so tests never touch the real ones.
 const PERSIST_DIR = process.env.CLAWO_SESSIONS_DIR || path.join(os.homedir(), '.openclaw');
 const PERSIST_FILE = path.join(PERSIST_DIR, 'claude-sessions.json');
 /** Largest request body the auto-proxy accepts: Anthropic's own Messages API limit (32 MB). */
@@ -3825,7 +3825,7 @@ export class SessionManager {
 
   // ─── PID Tracking ──────────────────────────────────────────────────────
 
-  private static PID_FILE = path.join(os.homedir(), '.openclaw', 'session-pids.json');
+  private static PID_FILE = path.join(PERSIST_DIR, 'session-pids.json');
 
   /** Take a session out of memory, with the goal adapter listening to it. */
   private _removeSession(name: string): void {
