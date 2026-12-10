@@ -1691,8 +1691,13 @@ describe('SessionManager', () => {
 
       await mgr.startSession({ name: 'img-agy', cwd: dir, engine: 'agy', model: 'gemini-3.5-flash' });
       lastMock().setBusy(false);
-      await expect(mgr.sendMessage('img-agy', 'what is this?', { images: [png] })).rejects.toThrow(
-        /agy, which cannot take images/,
+      await mgr.sendMessage('img-agy', 'what is this?', { images: [png] });
+      expect(lastMock().sendCalls[0].options?.images).toEqual([png]);
+
+      await mgr.startSession({ name: 'img-gemini', cwd: dir, engine: 'gemini' });
+      lastMock().setBusy(false);
+      await expect(mgr.sendMessage('img-gemini', 'what is this?', { images: [png] })).rejects.toThrow(
+        /gemini, which cannot take images/,
       );
       expect(lastMock().sendCalls).toHaveLength(0);
     });

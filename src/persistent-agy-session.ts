@@ -189,6 +189,11 @@ export const AGY_READ_ONLY_NOTE =
   'This session is read-only: shell commands and file edits are refused, and a refused tool ends your turn with no ' +
   'answer. Read with your file tools (view_file, grep_search, list_dir, find_by_name) and give your answer as text.';
 
+/** What agy reads in place of image input: the files, which its view_file opens as images. */
+export function agyImageNote(images: readonly string[]): string {
+  return `Attached image${images.length > 1 ? 's' : ''} (open each with view_file before you answer):\n${images.map((p) => `- ${p}`).join('\n')}`;
+}
+
 /** The smallest compaction window accepted, as on Claude Code: below it a turn has too little room to run. */
 const MIN_AGY_AUTOCOMPACT_WINDOW = 100_000;
 
@@ -298,7 +303,12 @@ export class PersistentAgySession extends BaseOneShotSession {
    *
    * Every session-level flag goes on every turn: each turn is a new process.
    */
-  private _buildArgs(message: string, timeoutMs: number, turnEffort?: EffortLevel): { args: string[]; stdin?: string } {
+  private _buildArgs(
+    message: string,
+    timeoutMs: number,
+    turnEffort?: EffortLevel,
+    imageDirs: readonly string[] = [],
+  ): { args: string[]; stdin?: string } {
     // stream-json gives the conversation id up front, progress events while the
     // turn runs, and a final `result` carrying the answer plus real token usage.
     // Before this, the wrapper read plain text, scraped the id out of the log
@@ -396,7 +406,7 @@ export class PersistentAgySession extends BaseOneShotSession {
 
     // agy enforces the schema on the turn's final result.
     if (this._jsonSchemaArg) args.push('--json-schema', this._jsonSchemaArg);
-    for (const dir of this.options.addDir ?? []) args.push('--add-dir', dir);
+    for (const dir of new Set([...(this.options.addDir ?? []), ...imageDirs])) args.push('--add-dir', dir);
     // An unknown name ends the run before any model turn with a result error
     // listing the agents there are, which the turn surfaces like any other.
     if (this.options.agent) args.push('--agent', this.options.agent);
@@ -491,7 +501,8 @@ export class PersistentAgySession extends BaseOneShotSession {
     const deadline = Date.now() + (options.timeout || 300_000);
     const readOnly = this.options.sandboxMode === 'read-only';
     const editing = !readOnly && this.options.permissionMode === 'acceptEdits';
-    let next = message;
+    // agy takes no image input: its folders join the workspace and the model opens each file itself.
+    let next = options.images?.length ? `${message}\n\n${agyImageNote(options.images)}` : message;
     for (let attempt = 0; ; attempt++) {
       try {
         return await this._runOnce(next, { ...options, timeout: Math.max(1, deadline - Date.now()) });
@@ -519,7 +530,8 @@ export class PersistentAgySession extends BaseOneShotSession {
 
   private _runOnce(message: string, options: SessionSendOptions): Promise<TurnResult> {
     const timeout = options.timeout || 300_000;
-    const { args, stdin } = this._buildArgs(message, timeout, options.effort);
+    const imageDirs = [...new Set((options.images ?? []).map((p) => path.dirname(p)))];
+    const { args, stdin } = this._buildArgs(message, timeout, options.effort, imageDirs);
 
     // The path is stable for the session, so remove the previous turn's file
     // before spawning. If that cannot be proven, do not inspect the file at all:

@@ -606,6 +606,30 @@ describe('PersistentAgySession', () => {
       }
     });
 
+    it('takes images as files: their folders join --add-dir and the prompt names each path', async () => {
+      const session = new PersistentAgySession({
+        name: 'test',
+        cwd: '/tmp',
+        permissionMode: 'bypassPermissions',
+        addDir: ['/srv/a'],
+      });
+      await session.start();
+      const sent = session.send('what is this?', {
+        waitForComplete: true,
+        images: ['/srv/a/one.png', '/data/att/two.jpg'],
+      });
+      setTimeout(() => {
+        feedText(mockProc, JSON.stringify({ event: 'init', conversation_id: CONV }) + '\n');
+        succeedProc(mockProc);
+      }, 10);
+      await sent;
+      const args = mockSpawn.mock.calls[0][1] as string[];
+      expect(valuesOf(args, '--add-dir')).toEqual(['/srv/a', '/data/att']);
+      const prompt = args[args.indexOf('-p') + 1];
+      expect(prompt.startsWith('what is this?')).toBe(true);
+      expect(prompt).toContain('- /srv/a/one.png\n- /data/att/two.jpg');
+    });
+
     it('passes each addDir entry as its own --add-dir', async () => {
       for (const args of await twoTurns({ addDir: ['/srv/a', '/srv/b'] })) {
         expect(valuesOf(args, '--add-dir')).toEqual(['/srv/a', '/srv/b']);

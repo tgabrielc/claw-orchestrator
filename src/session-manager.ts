@@ -192,7 +192,7 @@ import { compileSafeRegex, sanitizeCwd, validateImagePaths, validateName } from 
 import { defaultEngine, sessionDefaults } from './clawo-config.js';
 
 /** Engines whose wrapper passes `SendOptions.images` to the model. */
-const IMAGE_ENGINES = new Set<string>(['claude', 'codex', 'codex-app', 'grok', 'opencode']);
+const IMAGE_ENGINES = new Set<string>(['claude', 'codex', 'codex-app', 'agy', 'grok', 'opencode']);
 import { PersistentClaudeSession } from './persistent-session.js';
 import {
   ClaudeAccountPool,
@@ -1562,7 +1562,7 @@ export class SessionManager {
         const engine = managed.config.engine ?? 'claude';
         if (!IMAGE_ENGINES.has(engine)) {
           throw new Error(
-            `Session '${name}' runs on ${engine}, which cannot take images; claude, codex, codex-app, grok and opencode can`,
+            `Session '${name}' runs on ${engine}, which cannot take images; claude, codex, codex-app, agy, grok and opencode can`,
           );
         }
         sendOpts.images = validateImagePaths(options.images, [
