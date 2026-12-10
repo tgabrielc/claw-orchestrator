@@ -830,9 +830,22 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
         // `tool_result` event, so a failed tool is only visible here.
         if (Array.isArray(event.message?.content)) {
           for (const block of event.message.content as Array<Record<string, unknown>>) {
-            if (block?.type === 'tool_result' && block.is_error === true) {
+            if (block?.type !== 'tool_result') continue;
+            if (block.is_error === true) {
               this.stats.toolErrors++;
               this._fireHook('onToolError', { tool: block.tool_use_id, error: block.content });
+            }
+            const result = {
+              id: String(block.tool_use_id ?? ''),
+              tool_use_id: block.tool_use_id,
+              status: block.is_error === true ? 'error' : 'ok',
+              output: block.content,
+              is_error: block.is_error === true,
+            };
+            try {
+              this._streamCallbacks?.onToolResult?.(result);
+            } catch (err) {
+              this.emit(SESSION_EVENT.LOG, `[stream callback error] onToolResult: ${(err as Error).message}`);
             }
           }
         }
@@ -846,11 +859,13 @@ export class PersistentClaudeSession extends EventEmitter implements ISession {
           for (const block of event.message.content) {
             if (block.type === 'tool_use') {
               this.stats.toolCalls++;
+              const b = block as Record<string, unknown>;
               const toolEvent = {
-                tool: {
-                  name: (block as Record<string, unknown>).name,
-                  input: (block as Record<string, unknown>).input || {},
-                },
+                tool: { id: b.id, name: b.name, input: b.input || {} },
+                id: String(b.id ?? ''),
+                name: b.name,
+                input: b.input || {},
+                status: 'running',
               };
               try {
                 this._streamCallbacks?.onToolUse?.(toolEvent);

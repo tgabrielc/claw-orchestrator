@@ -760,6 +760,49 @@ describe('PersistentAgySession', () => {
     const stepLine = (step: Record<string, unknown>) =>
       JSON.stringify({ event: 'step_update', step_update: { conversation_id: CONV, ...step } }) + '\n';
 
+    it('reports each tool call as it starts and when it ends, with one id and its output', async () => {
+      const session = new PersistentAgySession({ name: 'test', cwd: '/tmp', permissionMode: 'bypassPermissions' });
+      await session.start();
+      const uses: Record<string, unknown>[] = [];
+      const results: Record<string, unknown>[] = [];
+      const sendPromise = session.send('ls', {
+        waitForComplete: true,
+        callbacks: {
+          onToolUse: (e: Record<string, unknown>) => uses.push(e),
+          onToolResult: (e: Record<string, unknown>) => results.push(e),
+        },
+      });
+      setTimeout(() => {
+        const tool = { name: 'run_command', parameters: { CommandLine: 'ls' } };
+        feedText(mockProc, stepLine({ step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_info: tool }));
+        feedText(
+          mockProc,
+          stepLine({ step_index: 2, state: 'DONE', step_type: 'tool', tool_info: { ...tool, output: 'b.txt' } }),
+        );
+        feedText(mockProc, stepLine({ step_index: 2, state: 'DONE', step_type: 'tool', tool_info: tool })); // repeated: once
+        feedText(
+          mockProc,
+          stepLine({ step_index: 3, state: 'ERROR', step_type: 'tool', tool_info: { name: 'view_file' } }),
+        );
+        feedText(
+          mockProc,
+          JSON.stringify({ event: 'result', result: { conversation_id: CONV, status: 'SUCCESS', response: 'ok' } }) +
+            '\n',
+        );
+        closeProc(mockProc, 0);
+      }, 10);
+      await sendPromise;
+      expect(uses.map((e) => [e.id, e.name, e.status])).toEqual([
+        [`${CONV}#2`, 'run_command', 'running'],
+        [`${CONV}#3`, 'view_file', 'running'],
+      ]);
+      expect(uses[0].input).toEqual({ CommandLine: 'ls' });
+      expect(results.map((e) => [e.id, e.status, e.output])).toEqual([
+        [`${CONV}#2`, 'ok', 'b.txt'],
+        [`${CONV}#3`, 'error', undefined],
+      ]);
+    });
+
     // Shapes from a real agy 1.5.x turn: the agent's text streams as `text_delta`
     // on agent_response steps between tool steps; `result.response` repeats it all.
     it('streams the agent text as it comes, in order with tool calls, and not twice', async () => {

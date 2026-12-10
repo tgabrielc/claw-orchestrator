@@ -476,6 +476,54 @@ describe('PersistentCodexSession', () => {
     session.stop();
   });
 
+  it('reports a tool call when it starts and when it ends, and one it never saw start as both', async () => {
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
+    await session.start();
+    const uses: Record<string, unknown>[] = [];
+    const results: Record<string, unknown>[] = [];
+    const p = session.send('hi', {
+      waitForComplete: true,
+      callbacks: {
+        onToolUse: (e: unknown) => uses.push(e as Record<string, unknown>),
+        onToolResult: (e: unknown) => results.push(e as Record<string, unknown>),
+      },
+    });
+    setTimeout(() => {
+      const cmd = { id: 'item_1', type: 'command_execution', command: 'ls', status: 'in_progress' };
+      mockProc.stdout.push(JSON.stringify({ type: 'item.started', item: cmd }) + '\n');
+      mockProc.stdout.push(JSON.stringify({ type: 'item.started', item: { id: 'r', type: 'reasoning' } }) + '\n');
+      mockProc.stdout.push(
+        JSON.stringify({
+          type: 'item.completed',
+          item: { ...cmd, status: 'failed', exit_code: 2, aggregated_output: 'no such dir' },
+        }) + '\n',
+      );
+      mockProc.stdout.push(
+        JSON.stringify({
+          type: 'item.completed',
+          item: { id: 'item_2', type: 'file_change', changes: [{ path: 'a.ts' }] },
+        }) + '\n',
+      );
+      mockProc.stdout.push(
+        JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'done' } }) + '\n',
+      );
+      mockProc.stdout.push(null);
+      mockProc.emit('close', 0);
+    }, 10);
+    await p;
+    expect(uses.map((e) => [e.id, e.name, e.status])).toEqual([
+      ['item_1', 'command_execution', 'running'],
+      ['item_2', 'file_change', 'running'],
+    ]);
+    expect(uses[0].input).toEqual({ command: 'ls' });
+    expect(uses[1].input).toEqual({ changes: [{ path: 'a.ts' }] });
+    expect(results.map((e) => [e.id, e.status, e.output, e.tool_use_id])).toEqual([
+      ['item_1', 'error', 'no such dir', 'item_1'],
+      ['item_2', 'ok', undefined, 'item_2'],
+    ]);
+    session.stop();
+  });
+
   // Regression guard: BaseOneShotSession hardcoded contextPercent to 0, so any
   // consumer gating on it — notably the openai-compat auto-compaction — could
   // never fire for a one-shot engine, and a resumed thread grew until the CLI

@@ -1588,10 +1588,10 @@ export class SessionManager {
             safe(() => options.onEvent?.({ type: 'text', result: text } as StreamEvent));
           },
           onToolUse: (event: unknown) => {
-            safe(() => options.onEvent?.({ type: 'tool_use', ...(event as object) } as StreamEvent));
+            safe(() => options.onEvent?.({ ...(event as object), type: 'tool_use' } as StreamEvent));
           },
           onToolResult: (event: unknown) => {
-            safe(() => options.onEvent?.({ type: 'tool_result', ...(event as object) } as StreamEvent));
+            safe(() => options.onEvent?.({ ...(event as object), type: 'tool_result' } as StreamEvent));
           },
           onRateLimit: (info: unknown) => {
             safe(() => options.onRateLimit?.(info));

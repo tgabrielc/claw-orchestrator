@@ -56,6 +56,29 @@ interface CodexItemCompleted {
   type: 'item.completed';
   item: { id?: string; type?: string; text?: string; exit_code?: number };
 }
+
+/** Items that are not tool calls: the reply, reasoning, the plan. */
+const NOT_TOOLS = new Set(['agent_message', 'reasoning', 'todo_list']);
+
+/** A tool item as the shared `ToolEvent` fields (name: the MCP tool, else the item type). */
+function codexToolFields(item: Record<string, unknown>, status: 'running' | 'ok' | 'error') {
+  const input =
+    item.arguments ??
+    (item.command !== undefined
+      ? { command: item.command }
+      : item.changes !== undefined
+        ? { changes: item.changes }
+        : item.query !== undefined
+          ? { query: item.query }
+          : undefined);
+  return {
+    id: String(item.id ?? ''),
+    name: String((item.type === 'mcp_tool_call' && item.tool) || item.type || 'tool'),
+    input,
+    status,
+    ...(status === 'running' ? {} : { output: item.aggregated_output ?? item.result ?? item.output ?? item.error }),
+  };
+}
 interface CodexTurnCompleted {
   type: 'turn.completed';
   usage?: {
@@ -587,6 +610,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
       let stdoutBuf = '';
       let stderr = '';
       let assistantText = '';
+      /** Tool items whose item.started was reported, so their completion goes to onToolResult. */
+      const startedTools = new Set<string>();
       let lastUsage: CodexTurnCompleted['usage'] | undefined;
       let turnError: string | undefined;
       let settled = false;
@@ -640,6 +665,17 @@ export class PersistentCodexSession extends BaseOneShotSession {
             }
             break;
           }
+          case 'item.started': {
+            const item = (event as { item?: Record<string, unknown> }).item;
+            if (!item || typeof item.type !== 'string' || NOT_TOOLS.has(item.type)) break;
+            if (typeof item.id === 'string') startedTools.add(item.id);
+            try {
+              options.callbacks?.onToolUse?.({ ...(event as object), ...codexToolFields(item, 'running') });
+            } catch {
+              // User callback errors are not fatal.
+            }
+            break;
+          }
           case 'item.completed': {
             const it = event as CodexItemCompleted;
             const itemType = it.item?.type;
@@ -668,8 +704,20 @@ export class PersistentCodexSession extends BaseOneShotSession {
               ) {
                 this._stats.toolErrors++;
               }
+              const item = it.item as Record<string, unknown>;
+              const failed = item.status === 'failed' || (typeof item.exit_code === 'number' && item.exit_code !== 0);
+              const fields = codexToolFields(item, failed ? 'error' : 'ok');
               try {
-                options.callbacks?.onToolUse?.(event);
+                // A call whose start was never reported opens here, then closes at once.
+                if (!startedTools.delete(fields.id)) {
+                  options.callbacks?.onToolUse?.({ ...(event as object), ...fields, status: 'running' });
+                }
+                options.callbacks?.onToolResult?.({
+                  ...(event as object),
+                  ...fields,
+                  tool_use_id: fields.id,
+                  is_error: failed,
+                });
               } catch {
                 // Same swallow rule.
               }

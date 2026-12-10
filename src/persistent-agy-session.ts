@@ -554,6 +554,9 @@ export class PersistentAgySession extends BaseOneShotSession {
       // Tool steps already counted this turn, by conversation and step index:
       // agy reports a tool step when it starts and again when it is done.
       const toolSteps = new Set<string>();
+      /** Tool calls already closed through onToolResult; a call agy reports without a step index gets its own id. */
+      const closedTools = new Set<string>();
+      let unindexed = 0;
 
       const startedAt = Date.now();
       const proc = spawnEngine(this.engineBin, args, {
@@ -662,16 +665,42 @@ export class PersistentAgySession extends BaseOneShotSession {
         // a subagent streams from its own conversation.
         if (step && (step.tool_info || step.subagent_info)) {
           const key = step.step_index === undefined ? undefined : `${step.conversation_id ?? ''}#${step.step_index}`;
+          const info = step.tool_info as { name?: unknown; parameters?: unknown; output?: unknown } | undefined;
+          const named = !!info && typeof info.name === 'string';
+          const id = key ?? `agy-tool-${++unindexed}`;
           if (key ? !toolSteps.has(key) : step.state !== 'ACTIVE') {
             if (key) toolSteps.add(key);
             this._stats.toolCalls++;
-            const info = step.tool_info as { name?: unknown; parameters?: unknown } | undefined;
-            if (info && typeof info.name === 'string') {
+            if (named) {
+              const input = info!.parameters;
               try {
-                options.callbacks?.onToolUse?.({ tool: { name: info.name, input: info.parameters } });
+                options.callbacks?.onToolUse?.({
+                  tool: { id, name: info!.name, input },
+                  id,
+                  name: info!.name,
+                  input,
+                  status: 'running',
+                });
               } catch {
                 /* user callback */
               }
+            }
+          }
+          // Closed when the step leaves ACTIVE (DONE, or an error state).
+          if (named && step.state && step.state !== 'ACTIVE' && !closedTools.has(id)) {
+            closedTools.add(id);
+            const failed = step.state !== 'DONE';
+            try {
+              options.callbacks?.onToolResult?.({
+                id,
+                tool_use_id: id,
+                name: info!.name,
+                status: failed ? 'error' : 'ok',
+                output: info!.output,
+                is_error: failed,
+              });
+            } catch {
+              /* user callback */
             }
           }
         }

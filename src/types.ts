@@ -876,9 +876,24 @@ export interface SessionSendOptions {
   callbacks?: StreamCallbacks;
 }
 
+/**
+ * The fields every engine's tool event carries (claude, codex, agy), next to its own. `onToolUse`
+ * gets a call with `status: 'running'`; `onToolResult` closes the call with the same `id`, its
+ * status and its output. A call whose start the engine never reported gets both, back to back.
+ */
+export interface ToolEvent {
+  id: string;
+  name: string;
+  input?: unknown;
+  status: 'running' | 'ok' | 'error';
+  output?: unknown;
+}
+
 export interface StreamCallbacks {
   onText?: (text: string) => void;
+  /** A tool call starting: a `ToolEvent` (status `running`) on claude, codex and agy. */
   onToolUse?: (event: unknown) => void;
+  /** A tool call ending: a `ToolEvent` (status `ok` or `error`) on claude, codex and agy. */
   onToolResult?: (event: unknown) => void;
   onRateLimit?: (info: unknown) => void;
   /** Claude only: system frames (init, api_retry, compact_boundary, model_refusal_fallback) of the running turn. */

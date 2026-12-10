@@ -668,14 +668,25 @@ describe('PersistentClaudeSession', () => {
       { type: 'result', subtype: 'success', result: 'DONE' },
     ];
 
-    it('reports each tool call once, with its input, and counts failed tool results', () => {
+    it('reports each tool call once, with its id and input, then its result, and counts failed tool results', () => {
       const seen: unknown[] = [];
+      const results: unknown[] = [];
       session.on(SESSION_EVENT.TOOL_USE, (e: unknown) => seen.push(e));
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (session as any)._streamCallbacks = { onToolResult: (e: unknown) => results.push(e) };
       for (const event of twoToolTurn) mockProc.stdout.emit('data', Buffer.from(JSON.stringify(event) + '\n'));
       expect(session.stats.toolCalls).toBe(2);
-      expect(seen).toEqual([
-        { tool: { name: 'Bash', input: { command: 'echo one' } } },
-        { tool: { name: 'Bash', input: { command: 'exit 3' } } },
+      const call = (id: string, command: string) => ({
+        tool: { id, name: 'Bash', input: { command } },
+        id,
+        name: 'Bash',
+        input: { command },
+        status: 'running',
+      });
+      expect(seen).toEqual([call('toolu_1', 'echo one'), call('toolu_2', 'exit 3')]);
+      expect(results).toEqual([
+        { id: 'toolu_1', tool_use_id: 'toolu_1', status: 'ok', output: 'one', is_error: false },
+        { id: 'toolu_2', tool_use_id: 'toolu_2', status: 'error', output: 'Exit code 3', is_error: true },
       ]);
       expect(session.stats.toolErrors).toBe(1);
       expect(session.stats.turnsSucceeded).toBe(1);
