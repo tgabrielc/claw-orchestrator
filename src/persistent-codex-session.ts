@@ -493,6 +493,12 @@ export class PersistentCodexSession extends BaseOneShotSession {
       args.push(...(review ? ['--approve-for-me'] : ['--sandbox', sandbox]), '--skip-git-repo-check', '--json');
       if (this.options.cwd) args.push('-C', this.options.cwd);
     }
+    // codex 0.174 no longer forces approval: never in exec, and on-request cancels every MCP call
+    // that is not read-only. A session that bypasses permissions with no sandbox asks nothing, MCP
+    // calls included; a sandboxed one keeps codex's own policy.
+    if (this.options.permissionMode === 'bypassPermissions' && sandbox === 'danger-full-access') {
+      args.push('-c', 'approval_policy="never"');
+    }
     // Structured output: Codex 0.132+ accepts `--output-schema <FILE>` on both
     // `exec` and `exec resume`, enforcing the model's final response shape.
     // The engine-agnostic `jsonSchema` config is inline; Codex needs a path.

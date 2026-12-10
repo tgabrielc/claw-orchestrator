@@ -99,8 +99,40 @@ describe('PersistentCodexSession', () => {
     expect(readFileSync(schemaPath, 'utf8')).toBe(schema);
 
     // stop() removes the temp file.
-    session.stop();
+    await session.stop();
     expect(existsSync(schemaPath)).toBe(false);
+  });
+
+  it('asks for no approval, MCP calls included, when the session bypasses permissions unsandboxed: first turn and resumed', async () => {
+    const policy = (args: string[]) => args.filter((a, i) => args[i - 1] === '-c' && a.startsWith('approval_policy'));
+    const session = new PersistentCodexSession({
+      name: 'test',
+      cwd: '/tmp',
+      permissionMode: 'bypassPermissions',
+      sandboxMode: 'danger-full-access',
+    });
+    await session.start();
+    for (const thread of ['thread-1', 'thread-1']) {
+      const p = session.send('hi', { waitForComplete: true });
+      const proc = mockProc;
+      setTimeout(() => runTurn(proc, thread), 10);
+      await p;
+      mockProc = createMockProcess();
+      mockSpawn.mockReturnValue(mockProc);
+    }
+    const [first, resumed] = mockSpawn.mock.calls.map((c) => c[1] as string[]);
+    expect(resumed).toContain('resume');
+    expect([policy(first), policy(resumed)]).toEqual([['approval_policy="never"'], ['approval_policy="never"']]);
+    await session.stop();
+    // a sandboxed session (the default: bypass, workspace-write) keeps codex's own policy
+    mockSpawn.mockClear();
+    const plain = new PersistentCodexSession({ name: 'test', cwd: '/tmp', permissionMode: 'bypassPermissions' });
+    await plain.start();
+    const p = plain.send('hi', { waitForComplete: true });
+    setTimeout(() => runTurn(mockProc, 'thread-2'), 10);
+    await p;
+    expect(policy(mockSpawn.mock.calls[0][1] as string[])).toEqual([]);
+    await plain.stop();
   });
 
   it('redacts secrets from stderr in its log lines and in the error a failed turn rejects with', async () => {
