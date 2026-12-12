@@ -620,10 +620,17 @@ describe('models registered on 2026-09-23', () => {
     expect(lookupModel('gpt-6-sol')!.pricing).not.toEqual(lookupModel('gpt-5.6-sol')!.pricing);
   });
 
-  it('prices GPT-6.2 at its own rates, not at the GPT-6 rows of the same names', () => {
+  it('prices GPT-6.2 and GPT-6.3 at their own rates, not at the GPT-6 rows of the same names', () => {
+    expect(lookupModel('gpt-6.3-astra')).toMatchObject({
+      id: 'gpt-6.3-astra',
+      engine: 'codex',
+      provider: 'openai',
+      pricing: { input: 8, output: 40, cached: 0.4 },
+      contextWindow: 1_050_000,
+    });
     expect(lookupModel('gpt-6.2-astra')!.pricing).toEqual({ input: 8, output: 40, cached: 0.4 });
     expect(lookupModel('gpt-6.2-sol')!.pricing).toEqual({ input: 2, output: 10, cached: 0.1 });
-    for (const id of ['gpt-6.2-astra', 'gpt-6.2-sol']) {
+    for (const id of ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol']) {
       expect(getContextWindow(id), id).toBe(1_050_000);
       expect(lookupModel(id)!.engine, id).toBe('codex');
     }

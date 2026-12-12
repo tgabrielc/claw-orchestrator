@@ -52,31 +52,42 @@ interface CodexThreadStarted {
   type: 'thread.started';
   thread_id: string;
 }
+type CodexAgentMessagePhase = 'commentary' | 'partial_answer' | 'final_answer';
+
 interface CodexItemCompleted {
   type: 'item.completed';
-  item: { id?: string; type?: string; text?: string; exit_code?: number };
+  item: { id?: string; type?: string; text?: string; exit_code?: number; phase?: CodexAgentMessagePhase | string };
 }
 
 /** Items that are not tool calls: the reply, reasoning, the plan. */
 const NOT_TOOLS = new Set(['agent_message', 'reasoning', 'todo_list']);
 
-/** A tool item as the shared `ToolEvent` fields (name: the MCP tool, else the item type). */
+/** A tool item as the shared `ToolEvent` fields (name: the MCP/collab tool, else the item type). */
 function codexToolFields(item: Record<string, unknown>, status: 'running' | 'ok' | 'error') {
   const input =
     item.arguments ??
-    (item.command !== undefined
-      ? { command: item.command }
-      : item.changes !== undefined
-        ? { changes: item.changes }
-        : item.query !== undefined
-          ? { query: item.query }
-          : undefined);
+    (item.type === 'collab_tool_call'
+      ? {
+          ...(item.prompt !== undefined ? { prompt: item.prompt } : {}),
+          ...(item.receiver_thread_ids !== undefined ? { receiver_thread_ids: item.receiver_thread_ids } : {}),
+          ...(item.sender_thread_id !== undefined ? { sender_thread_id: item.sender_thread_id } : {}),
+        }
+      : item.command !== undefined
+        ? { command: item.command }
+        : item.changes !== undefined
+          ? { changes: item.changes }
+          : item.query !== undefined
+            ? { query: item.query }
+            : undefined);
+  const isNamedTool = item.type === 'mcp_tool_call' || item.type === 'collab_tool_call';
   return {
     id: String(item.id ?? ''),
-    name: String((item.type === 'mcp_tool_call' && item.tool) || item.type || 'tool'),
+    name: String((isNamedTool && item.tool) || item.type || 'tool'),
     input,
     status,
-    ...(status === 'running' ? {} : { output: item.aggregated_output ?? item.result ?? item.output ?? item.error }),
+    ...(status === 'running'
+      ? {}
+      : { output: item.aggregated_output ?? item.result ?? item.output ?? item.agents_states ?? item.error }),
   };
 }
 interface CodexTurnCompleted {
@@ -621,6 +632,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
       let stdoutBuf = '';
       let stderr = '';
       let assistantText = '';
+      let finalAnswerText: string | undefined;
       /** Tool items whose item.started was reported, so their completion goes to onToolResult. */
       const startedTools = new Set<string>();
       let lastUsage: CodexTurnCompleted['usage'] | undefined;
@@ -692,7 +704,12 @@ export class PersistentCodexSession extends BaseOneShotSession {
             const itemType = it.item?.type;
             if (itemType === 'agent_message' && typeof it.item.text === 'string') {
               const chunk = it.item.text;
-              assistantText += chunk;
+              const phase = it.item.phase;
+              if (phase === 'final_answer') {
+                finalAnswerText = chunk;
+              } else if (phase !== 'commentary') {
+                assistantText += chunk;
+              }
               try {
                 options.callbacks?.onText?.(chunk);
               } catch {
@@ -706,7 +723,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
               // Plan / todo-list updates (model-initiated or via --include-plan-tool).
               this.emit(SESSION_EVENT.LOG, `[codex-plan] ${trimmed}`);
             } else {
-              // Real tool-call items: command_execution, file_change, mcp_tool_call, web_search.
+              // Real tool-call items: command_execution, file_change, mcp_tool_call, collab_tool_call, web_search.
               this._stats.toolCalls++;
               if (
                 itemType === 'command_execution' &&
@@ -829,9 +846,9 @@ export class PersistentCodexSession extends BaseOneShotSession {
         const lastRequestPrompt = this._lastRequestPrompt();
         if (lastRequestPrompt !== undefined) this._reportTurnInputTokens(lastRequestPrompt);
         this._reportRequests(options.callbacks, rolloutMark);
-        // The answer alone when codex wrote it; every message of the turn when it
-        // did not (a failed turn, or an older codex).
-        const text = takeLastMessage() ?? assistantText;
+        // The answer alone when codex wrote it; otherwise the final_answer phase
+        // (if present) or non-commentary streamed messages.
+        const text = takeLastMessage() ?? finalAnswerText ?? assistantText;
         this._addHistory({ text, code });
 
         const images = [...this._generatedImages()].filter((p) => !imagesBefore.has(p));

@@ -1246,3 +1246,149 @@ describe('PersistentCodexSession — CLAWO_TMPDIR', () => {
     }
   });
 });
+
+describe('PersistentCodexSession — agent_message.phase and collab_tool_call', () => {
+  let mockProc: ReturnType<typeof createMockProcess>;
+
+  beforeEach(() => {
+    process.env.CODEX_HOME = codexHome;
+    mockProc = createMockProcess();
+    mockSpawn.mockReset();
+    mockSpawn.mockReturnValue(mockProc);
+  });
+
+  it('excludes commentary phase from assistantText when final_answer phase is present', async () => {
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
+    await session.start();
+    const texts: string[] = [];
+    const p = session.send('hi', { waitForComplete: true, callbacks: { onText: (t) => texts.push(t) } });
+    setTimeout(() => {
+      mockProc.stdout.push(JSON.stringify({ type: 'thread.started', thread_id: 'thread-phase-1' }) + '\n');
+      mockProc.stdout.push(
+        JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'agent_message', text: 'Checking files...', phase: 'commentary' },
+        }) + '\n',
+      );
+      mockProc.stdout.push(
+        JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'agent_message', text: 'Partial draft', phase: 'partial_answer' },
+        }) + '\n',
+      );
+      mockProc.stdout.push(
+        JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'agent_message', text: 'Final answer', phase: 'final_answer' },
+        }) + '\n',
+      );
+      mockProc.stdout.push(
+        JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'agent_message', text: 'Let me know if you need more.', phase: 'commentary' },
+        }) + '\n',
+      );
+      mockProc.stdout.push(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1 } }) + '\n');
+      mockProc.stdout.push(null);
+      mockProc.emit('close', 0);
+    }, 10);
+    const result = (await p) as { text: string; event: Record<string, unknown> };
+    expect(result.text).toBe('Final answer');
+    expect(result.event.result).toBe('Final answer');
+    expect(texts).toEqual(['Checking files...', 'Partial draft', 'Final answer', 'Let me know if you need more.']);
+    await session.stop();
+  });
+
+  it('keeps partial_answer and ignores commentary when no final_answer is emitted', async () => {
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
+    await session.start();
+    const p = session.send('hi', { waitForComplete: true });
+    setTimeout(() => {
+      mockProc.stdout.push(
+        JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'agent_message', text: 'Thinking...', phase: 'commentary' },
+        }) + '\n',
+      );
+      mockProc.stdout.push(
+        JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'agent_message', text: 'Partial result', phase: 'partial_answer' },
+        }) + '\n',
+      );
+      mockProc.stdout.push(null);
+      mockProc.emit('close', 0);
+    }, 10);
+    const result = (await p) as { text: string };
+    expect(result.text).toBe('Partial result');
+    await session.stop();
+  });
+
+  it('extracts tool name, input, and agents_states output for collab_tool_call items', async () => {
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
+    await session.start();
+    const uses: Record<string, unknown>[] = [];
+    const results: Record<string, unknown>[] = [];
+    const p = session.send('delegate', {
+      waitForComplete: true,
+      callbacks: {
+        onToolUse: (e: unknown) => uses.push(e as Record<string, unknown>),
+        onToolResult: (e: unknown) => results.push(e as Record<string, unknown>),
+      },
+    });
+    const agentsStates = {
+      'thr-child-1': { status: 'completed', message: 'Done' },
+    };
+    setTimeout(() => {
+      const started = {
+        id: 'collab_1',
+        type: 'collab_tool_call',
+        tool: 'spawn_agent',
+        prompt: 'Inspect the repo',
+        sender_thread_id: 'thr-parent',
+        receiver_thread_ids: ['thr-child-1'],
+        status: 'in_progress',
+      };
+      mockProc.stdout.push(JSON.stringify({ type: 'item.started', item: started }) + '\n');
+      mockProc.stdout.push(
+        JSON.stringify({
+          type: 'item.completed',
+          item: {
+            ...started,
+            status: 'completed',
+            agents_states: agentsStates,
+          },
+        }) + '\n',
+      );
+      mockProc.stdout.push(null);
+      mockProc.emit('close', 0);
+    }, 10);
+    await p;
+    expect(uses).toHaveLength(1);
+    expect(uses[0]).toMatchObject({
+      id: 'collab_1',
+      name: 'spawn_agent',
+      status: 'running',
+      input: {
+        prompt: 'Inspect the repo',
+        receiver_thread_ids: ['thr-child-1'],
+        sender_thread_id: 'thr-parent',
+      },
+    });
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({
+      id: 'collab_1',
+      name: 'spawn_agent',
+      status: 'ok',
+      tool_use_id: 'collab_1',
+      is_error: false,
+      input: {
+        prompt: 'Inspect the repo',
+        receiver_thread_ids: ['thr-child-1'],
+        sender_thread_id: 'thr-parent',
+      },
+      output: agentsStates,
+    });
+    await session.stop();
+  });
+});

@@ -338,6 +338,13 @@ const MODELS: ModelDef[] = [
   // cache reads at 5% of input. Above 272K input tokens OpenAI doubles input
   // and cache rates and charges 1.5x output; the registry holds the base tier.
   {
+    id: 'gpt-6.3-astra',
+    engine: 'codex',
+    provider: 'openai',
+    pricing: { input: 8, output: 40, cached: 0.4 },
+    contextWindow: 1_050_000,
+  },
+  {
     id: 'gpt-6.2-astra',
     engine: 'codex',
     provider: 'openai',
