@@ -342,7 +342,8 @@ describe('codex exec — the short-lived app-server', () => {
     expect(server.written[0].params?.capabilities).toEqual({ experimentalApi: true });
     expect(server.written[1].params).toMatchObject({ threadId: THREAD, excludeTurns: true, approvalPolicy: 'never' });
     expect(session.getStats().turns).toBe(1);
-    expect(server.kill).toHaveBeenCalled();
+    // the fork ends the tree off the event loop (taskkill on Windows, then a plain kill when it finds nothing)
+    await vi.waitFor(() => expect(server.kill).toHaveBeenCalled());
   });
 
   it('answers a side question with thread/sample after the latest turn, and counts its usage', async () => {

@@ -54,7 +54,7 @@ function tempDir(prefix: string): string {
   return d;
 }
 afterEach(() => {
-  for (const d of tmp.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+  for (const d of tmp.splice(0)) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 describe('normalizeMcpServers', () => {

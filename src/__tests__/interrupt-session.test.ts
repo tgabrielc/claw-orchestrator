@@ -107,7 +107,7 @@ describe('an ACP agent', () => {
     // stop() settles once the agent's tree has ended (taskkill on Windows), so its folder can go next
     const done = async () => {
       await s.stop();
-      rmSync(cwd, { recursive: true, force: true });
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     };
     return { s, running, done };
   }

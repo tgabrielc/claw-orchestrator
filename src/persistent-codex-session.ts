@@ -1423,7 +1423,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
       return await fn(client);
     } finally {
       this._appClients.delete(client);
-      await client.close();
+      client.close();
     }
   }
 
