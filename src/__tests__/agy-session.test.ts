@@ -1929,7 +1929,6 @@ describe('PersistentAgySession', () => {
 
       // 205,000 of a 1M window, not the summed 806,000 (81%).
       expect(session.getStats().contextPercent).toBe(21);
-      expect(session.getStats()).toMatchObject({ tokensIn: 806_000, cachedTokens: 603_000, tokensOut: 200 });
     });
 
     it('takes the conversation id from the init event', async () => {

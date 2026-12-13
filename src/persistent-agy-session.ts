@@ -1178,6 +1178,7 @@ export class PersistentAgySession extends BaseOneShotSession {
       let lastRequestPrompt = 0;
       const usageSteps = new Set<string>();
       const openRequests = new Map<string, AgyUsage>();
+      const ownSteps = new Map<string, AgyUsage>();
       const reportRequest = (key: string, usage: AgyUsage): void => {
         openRequests.delete(key);
         usageSteps.add(key);
@@ -1324,9 +1325,13 @@ export class PersistentAgySession extends BaseOneShotSession {
           this.emit(SESSION_EVENT.TEXT, step.text_delta);
         }
         if (step && ownStep && step.usage && (step.step_type === 'agent_response' || step.step_type === 'checkpoint')) {
-          own.input += step.usage.input_tokens ?? 0;
-          own.output += step.usage.output_tokens ?? 0;
-          own.cache += step.usage.cache_read_tokens ?? 0;
+          // A step updates as it streams: only its latest figures count.
+          const stepKey = `${step.conversation_id ?? ''}#${step.step_index ?? `u${ownSteps.size}`}`;
+          const before = ownSteps.get(stepKey);
+          ownSteps.set(stepKey, step.usage);
+          own.input += (step.usage.input_tokens ?? 0) - (before?.input_tokens ?? 0);
+          own.output += (step.usage.output_tokens ?? 0) - (before?.output_tokens ?? 0);
+          own.cache += (step.usage.cache_read_tokens ?? 0) - (before?.cache_read_tokens ?? 0);
           if (step.step_type === 'checkpoint') checkpoint = step.usage;
           // `input_tokens` leaves the cached reads out; the prompt is both.
           const prompt = (step.usage.input_tokens ?? 0) + (step.usage.cache_read_tokens ?? 0);
@@ -1729,8 +1734,9 @@ export class PersistentAgySession extends BaseOneShotSession {
       return { input_tokens: steps.input, output_tokens: steps.output, cache_read_tokens: steps.cache };
     }
     if (!result) return undefined;
-    if (numTurns === undefined || numTurns <= 1) return result;
     const before = this._conversationUsage;
+    // the result sums the conversation: a later turn is its change since the last result (no num_turns: a known one)
+    if (numTurns === undefined ? !before : numTurns <= 1) return result;
     if (!before) return undefined;
     const delta = (k: keyof AgyUsage) => Math.max(0, (result[k] ?? 0) - (before[k] ?? 0));
     return {
