@@ -855,7 +855,8 @@ describe('MCP tool definitions', () => {
     }));
     const size = (value: unknown) => JSON.stringify(value).length;
     expect(size({ tools: served })).toBeLessThan(117_500);
-    expect(size(served.find((t) => t.name === 'session_start'))).toBeLessThan(24_500);
+    // 24_500 upstream; the fork's own session_start options (runTag, agyReadOnlyMode, …) add about 350
+    expect(size(served.find((t) => t.name === 'session_start'))).toBeLessThan(25_000);
   });
 });
 

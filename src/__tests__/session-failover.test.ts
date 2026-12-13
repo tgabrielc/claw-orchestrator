@@ -627,11 +627,11 @@ describe('a session with fallbackEngines', () => {
   it('drops a model named for the send, and skips an engine that cannot take the images', async () => {
     const img = path.join(tmpDir, 'shot.png');
     fs.writeFileSync(img, Buffer.from('89504e470d0a1a0a', 'hex'));
-    await start({ fallbackEngines: ['agy', 'codex'] });
+    await start({ fallbackEngines: ['acp:kimi-code', 'codex'] });
     behaviour.grok = () => ({ throw: GROK_LIMIT });
     const r = await mgr.sendMessage('s', 'look', { images: [img], model: 'grok-4.7-fast' });
     expect(on('s', 'grok').sends[0].options?.model).toBe('grok-4.7-fast');
-    // agy takes no images, so codex answered, on its own model.
+    // an ACP agent takes no images (agy does in this fork), so codex answered, on its own model.
     expect(r.failovers?.map((m) => m.to)).toEqual(['codex']);
     expect(on('s', 'codex').sends[0].options?.images).toEqual([fs.realpathSync(img)]);
     expect(on('s', 'codex').sends[0].options?.model).toBeUndefined();
