@@ -39,6 +39,7 @@ import { EventEmitter } from 'node:events';
 import { SESSION_EVENT } from './constants.js';
 import { classifyClaudeError } from './claude-goal-session.js';
 import type { GoalSession, GoalSnapshot, GoalStatus } from './kernel/nodes/goal.js';
+import { withTurnLimitsNote } from './turn-limits.js';
 import type { EngineType } from './types.js';
 
 /** Engines whose goals this adapter runs: one turn per send, and no goal loop of their own. */
@@ -48,6 +49,7 @@ export const TURN_GOAL_ENGINES: ReadonlySet<EngineType> = new Set<EngineType>([
   'opencode',
   'cursor',
   'acp',
+  'a2a',
 ]);
 
 /** What the adapter needs from a session. Every one-shot engine's session provides it. */
@@ -102,13 +104,30 @@ export const MAX_UNDECLARED_TURNS = 30;
 /** One turn may run this long; a turn that outlives it is a failed turn, and the node resumes the goal. */
 export const TURN_GOAL_TURN_TIMEOUT_MS = 3 * 60 * 60_000;
 
-/** Map a failed turn's error onto the codes the node treats as transient; see `classifyClaudeError`. */
+/**
+ * Map a failed turn's error onto the codes the node treats as transient; see
+ * `classifyClaudeError`, which reads a usage limit the way every engine words
+ * one (`usageLimitKind`).
+ */
 export function classifyTurnError(text: string): string | null {
-  const code = classifyClaudeError(text);
-  if (code) return code;
-  // Antigravity and the Gemini API word an exhausted allowance this way.
-  if (/quota|resource.?exhausted|out of credits|insufficient credits/i.test(text)) return 'usageLimitExceeded';
-  return null;
+  if (CONVERSATION_GONE_RE.test(text)) return 'conversationNotFound';
+  return classifyClaudeError(text);
+}
+
+/**
+ * The conversation a turn resumed is gone. agy 1.5.20 and later refuse an unknown `--conversation` id with this
+ * error (a result of status ERROR, exit 1) where earlier versions started a new conversation without a word.
+ */
+const CONVERSATION_GONE_RE = /\bconversation "[^"]*" not found\b/i;
+
+/**
+ * The status a goal takes after a failed turn: a usage limit waits for its reset, a failed login or a conversation
+ * that is gone ends the goal `blocked` (retrying brings neither back, as with a resume that comes back under
+ * another id), anything else pauses it for the node to resume.
+ */
+export function goalStatusAfterTurnError(code: string | null): 'usageLimited' | 'blocked' | 'paused' {
+  if (code === 'usageLimitExceeded') return 'usageLimited';
+  return code === 'unauthorized' || code === 'conversationNotFound' ? 'blocked' : 'paused';
 }
 
 /** The ending the agent declared on the last line of its reply, if any. */
@@ -160,6 +179,11 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
     /** The engine's own resumable conversation id, once it has one. */
     private readonly resumeId: () => string | undefined,
     private readonly open: TurnGoalOpen = {},
+    /**
+     * `limitsNote`: each turn's message ends with the time its turn's limit ends
+     * (src/turn-limits.ts), as a send's does; the session's `turnNote`.
+     */
+    private readonly opts: { limitsNote?: boolean } = {},
   ) {
     super();
     this._tokensAtOpen = this._sessionTokens();
@@ -201,6 +225,7 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
     status?: 'active' | 'paused';
     tokenBudget?: number | null;
     context?: string;
+    budgetFrom?: number;
   }): Promise<GoalSnapshot> {
     if (p.objective !== undefined) {
       this._epoch += 1;
@@ -211,7 +236,7 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
         tokensUsed: this._tokensUsed(),
         timeUsedSeconds: this._seconds(),
       };
-      this._budgetFrom = this._tokensUsed();
+      this._budgetFrom = p.budgetFrom ?? this._tokensUsed();
       this._undeclared = 0;
       const first = turnGoalPrompt(p.objective);
       this._startTurn(p.context?.trim() ? `${p.context.trim()}\n\n${first}` : first);
@@ -229,6 +254,10 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
           timeUsedSeconds: this._seconds(),
         };
       }
+      // The budget the node hands back with a resume, and where it counts from: a reopened
+      // session has no figure of its own for when the objective was set.
+      if (p.tokenBudget !== undefined) this._goal = { ...this._goal, tokenBudget: p.tokenBudget };
+      if (p.budgetFrom !== undefined) this._budgetFrom = p.budgetFrom;
       this._setStatus('active');
       this._undeclared = 0;
       if (!this._turnActive) this._startTurn(this._continuation());
@@ -334,7 +363,11 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
     }
     this._turnActive = true;
     this._turnStartedAt = Date.now();
-    void this.host.send(text, { waitForComplete: true, timeout: TURN_GOAL_TURN_TIMEOUT_MS }).then(
+    const now = this._turnStartedAt;
+    const sent = this.opts.limitsNote
+      ? withTurnLimitsNote(text, { now, endsAt: now + TURN_GOAL_TURN_TIMEOUT_MS })
+      : text;
+    void this.host.send(sent, { waitForComplete: true, timeout: TURN_GOAL_TURN_TIMEOUT_MS }).then(
       (r) => this._turnEnded(epoch, r, undefined),
       (err: unknown) => this._turnEnded(epoch, undefined, err),
     );
@@ -355,9 +388,7 @@ export class TurnGoalSession extends EventEmitter implements GoalSession {
       const code = classifyTurnError(message);
       this._fail(message, code);
       if (this._goal.status === 'active') {
-        this._setStatus(
-          code === 'usageLimitExceeded' ? 'usageLimited' : code === 'unauthorized' ? 'blocked' : 'paused',
-        );
+        this._setStatus(goalStatusAfterTurnError(code));
       }
       return;
     }

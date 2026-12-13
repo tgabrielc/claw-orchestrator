@@ -12,9 +12,10 @@
 import { SessionManager } from './session-manager.js';
 import {
   ACP_AGENT_SCHEMA,
+  A2A_AGENT_SCHEMA,
   CUSTOM_ENGINE_OR_PRESET_SCHEMA,
   CUSTOM_ENGINE_SCHEMA,
-  SESSION_START_PROPERTIES,
+  MCP_SESSION_START_PROPERTIES,
 } from './session-params.js';
 import { createProxyHandler } from './proxy/handler.js';
 import { EmbeddedServer } from './embedded-server.js';
@@ -34,21 +35,38 @@ import {
   councilWorkflow,
   fanoutWorkflow,
   goalWorkflow,
+  MODE_TEMPLATE_NAMES,
+  MODE_TEMPLATES,
+  modeEngineEntry,
+  modeTemplateDefaults,
+  modeTemplateVerb,
   solveWorkflow,
   type GoalArgs,
   type SolveArgs,
 } from './kernel/templates/index.js';
-import { isValidRunId, readEvents as readKernelEvents } from './kernel/store.js';
+import { defaultEngine } from './clawo-config.js';
+import { isValidRunId, readEvents as readKernelEvents, runIsDetached } from './kernel/store.js';
 import { resolveSecretRefs } from './kernel/secrets.js';
 import { runReport } from './kernel/projections.js';
 import { GOAL_ENGINES, type RunState, type WorkflowSpec } from './kernel/types.js';
 import { AUTOLOOP_TIMEOUT_SCHEMA, validateAutoloopTimeoutConfig } from './autoloop/types.js';
+import type { ForumConfig } from './kernel/forum.js';
+import { MSG_TOOLS } from './messaging/tools.js';
+import type { ModeSpec } from './modes.js';
+import { partialResults, type ToolUpdate } from './turn-stream.js';
 
 // ─── Standalone Export ───────────────────────────────────────────────────────
 
-export { SessionManager } from './session-manager.js';
+export { SessionManager, CapabilityUnsupportedError } from './session-manager.js';
 export { type FailureKind, limitKind } from './failure-kind.js';
 export { isTestPath } from './verify/protected-tests.js';
+export {
+  registerQuotaReader,
+  readEngineQuota,
+  quotaEngines,
+  type QuotaReader,
+  type QuotaReadOptions,
+} from './engine-quota.js';
 export { PersistentClaudeSession } from './persistent-session.js';
 export { BaseOneShotSession, type OneShotEngineConfig } from './base-oneshot-session.js';
 export { PersistentCodexSession } from './persistent-codex-session.js';
@@ -65,20 +83,38 @@ export { AutoloopRunner } from './autoloop/runner.js';
 export { ClaudeAgentDispatcher } from './autoloop/dispatcher.js';
 export { Msg as AutoloopMsg, validateMessage as autoloopValidate } from './autoloop/messages.js';
 export type { AutoloopEnvelope, AnyAutoloopMessage, AutoloopMessageType, AutoloopRole } from './autoloop/messages.js';
-export type { AgentDispatcher, AutoloopConfig, AutoloopState, AutoloopStatus, PushPolicy } from './autoloop/types.js';
+export type {
+  AgentDispatcher,
+  AutoloopChatResult,
+  AutoloopChatStatus,
+  AutoloopConfig,
+  AutoloopState,
+  AutoloopStatus,
+  PushPolicy,
+} from './autoloop/types.js';
 export { parseConsensus, stripConsensusTags, hasConsensusMarker } from './consensus.js';
 export { sanitizeCwd, validateRegex, validateName } from './validation.js';
 export type { SafeRegex } from './validation.js';
 export { type Logger, createConsoleLogger, nullLogger } from './logger.js';
 export { CircuitBreaker } from './circuit-breaker.js';
-export { InboxManager, type SessionLookup } from './inbox-manager.js';
+export { InboxManager, type SessionLookup } from './messaging/inbox-compat.js';
+export { Messaging, type MessageView, type MemberView } from './messaging/index.js';
 export type { ISession } from './types.js';
 export * from './types.js';
 
 // ─── Plugin Entry ────────────────────────────────────────────────────────────
 
-/** OpenClaw Plugin SDK interface (minimal typing for what we use) */
-type ToolExecute = (toolCallId: string, params: Record<string, unknown>) => Promise<unknown>;
+/**
+ * OpenClaw Plugin SDK interface (minimal typing for what we use). `onUpdate` is
+ * the host's callback for partial results while a tool runs (OpenClaw's
+ * `AgentToolUpdateCallback`; the MCP entry turns it into progress notifications).
+ */
+type ToolExecute = (
+  toolCallId: string,
+  params: Record<string, unknown>,
+  signal?: AbortSignal,
+  onUpdate?: ToolUpdate,
+) => Promise<unknown>;
 
 interface ToolDefinition {
   name: string;
@@ -104,7 +140,7 @@ interface PluginAPI {
     match?: string;
     handler: (...args: unknown[]) => Promise<boolean>;
   }): void;
-  registerService(def: { id: string; start: () => void; stop: () => void }): void;
+  registerService(def: { id: string; start: () => void; stop: () => void | Promise<void> }): void;
   /**
    * A host that already runs a SessionManager (`clawo serve`) hands it in: the
    * tools act on its sessions and runs, and no second manager or server starts.
@@ -141,7 +177,7 @@ function normalizeToolResult(result: unknown): AgentToolResult {
 const CHECK_ITEM_SCHEMA = {
   type: 'object',
   description:
-    "One check. `command` runs argv and gates on the exit code; `http` polls a URL; `screenshot` captures the page at each viewport and stores the PNGs as evidence (it does NOT judge the pixels); `diff_policy` asserts what the run was allowed to touch; `file` asserts a path exists / matches; `metric` reads a number from a command's output and holds it to bounds and, with `minDelta` / `maxRegression`, to the same command run on the run's base commit.",
+    "One check. `command` runs argv and gates on the exit code; `http` polls a URL; `screenshot` captures the page at each viewport and stores the PNGs as evidence (it does not judge the pixels); `diff_policy` asserts what the run was allowed to touch; `file` asserts a path exists / matches; `metric` reads a number from a command's output and holds it to bounds and, with `minDelta` / `maxRegression`, to the same command run on the run's base commit.",
   properties: {
     type: { type: 'string', enum: ['command', 'http', 'screenshot', 'diff_policy', 'file', 'metric'] },
     required: {
@@ -152,6 +188,15 @@ const CHECK_ITEM_SCHEMA = {
     args: { type: 'array', items: { type: 'string' }, description: 'command / metric: arguments.' },
     cwd: { type: 'string', description: 'command / metric: directory, relative to the run cwd.' },
     expectExit: { type: 'number', description: 'command: passing exit code (default 0).' },
+    mustFailOnBase: {
+      type: 'boolean',
+      description:
+        'command: require failure on base commit; passing on base too marks the check vacuous (default false).',
+    },
+    canary: {
+      type: 'boolean',
+      description: 'command: override contract tamperChecks for this check canary probe.',
+    },
     url: { type: 'string', description: 'http / screenshot: target URL.' },
     expectStatus: { type: 'number', description: 'http: expected status (default 200).' },
     viewports: {
@@ -210,18 +255,49 @@ const CHECK_ITEM_SCHEMA = {
   required: ['type'],
 };
 
-const AUTOLOOP_ENGINES = ENGINE_TYPES.filter((e) => e !== 'acp');
+const AUTOLOOP_ENGINES = ENGINE_TYPES.filter((e) => e !== 'acp' && e !== 'a2a');
 
 const ACP_AGENT_ID_SCHEMA = {
   type: 'string',
   description: 'With engine "acp": the id of a bundled ACP agent preset (`clawo engines`), such as kimi-code or dsh.',
 };
 
+/** A member's `mode` (`AgentBinding.mode`): its turn runs as a mode, as `session_send` `mode` runs a send. */
+const MEMBER_MODE_SCHEMA = {
+  type: ['string', 'object'],
+  description:
+    'This agent\'s turn runs as a mode, as session_send mode runs a message: a verb (boost, teamwork, swarm, workflow, best-of-n, deep-research, review, goal), "verb@route" ("boost@agy"), or the options object. It gets at least the mode\'s own time (boost 60 min, teamwork 240, …). Not with command, jsonSchema or objective.',
+  properties: {
+    verb: { type: 'string' },
+    route: { type: 'string' },
+    engines: { type: 'array', items: { type: 'string' } },
+    n: { type: 'number' },
+    rounds: { type: 'number' },
+    judges: { type: 'number' },
+    level: { type: 'string' },
+    worktree: { type: 'boolean' },
+    timeoutMinutes: { type: 'number' },
+  },
+};
+
+/** A member's `command` (`AgentBinding.command`): its turn goes through an engine command. */
+const MEMBER_COMMAND_SCHEMA = {
+  type: 'string',
+  description:
+    'This agent\'s turn goes through an engine command of its engine ("/boost", "/teamwork", "/best-of-n", "review" on Codex), as session_send command runs a message: checked against the engine\'s command list first, and given at least the command\'s own time. Not with mode.',
+};
+
+/** `a2aAgent` where a stored run spec holds it: a preset id or the agent's URL, never an inline config. */
+const A2A_AGENT_ID_SCHEMA = {
+  type: 'string',
+  description: 'With engine "a2a": the remote A2A agent, a bundled preset id (`clawo engines`) or its URL.',
+};
+
 /**
  * `customEngine` on the surfaces that also take a preset id: session_start,
  * session_handoff and council agents all reach `_createSession`, which expands a
- * string through resolveCustomEngine. Autoloop roles validate an inline config
- * and take CUSTOM_ENGINE_SCHEMA itself.
+ * string through resolveCustomEngine (CUSTOM_ENGINE_OR_PRESET_SCHEMA). Autoloop
+ * roles validate an inline config and take CUSTOM_ENGINE_SCHEMA itself.
  */
 
 /**
@@ -259,7 +335,8 @@ const plugin = {
     const registerTool = (definition: ToolDefinition): void => {
       const tool: ToolDefinition = {
         ...definition,
-        execute: async (toolCallId, params) => normalizeToolResult(await definition.execute(toolCallId, params)),
+        execute: async (toolCallId, params, signal, onUpdate) =>
+          normalizeToolResult(await definition.execute(toolCallId, params, signal, onUpdate)),
       };
       tools.set(definition.name, tool);
       api.registerTool(tool);
@@ -310,11 +387,12 @@ const plugin = {
     api.registerService({
       id: 'claw-orchestrator',
       start: () => api.logger.info('[claw-orchestrator] Plugin registered (lazy init — will activate on first use)'),
-      stop: () => {
-        if (server) server.stop().catch(() => {});
-        if (manager) manager.shutdown().catch(() => {});
+      // Settles once the server and the sessions have stopped, for a host that waits (`clawo-mcp`).
+      stop: async () => {
+        const stopping = [server?.stop().catch(() => {}), manager?.shutdown().catch(() => {})];
         server = null;
         manager = null;
+        await Promise.all(stopping);
       },
     });
 
@@ -347,10 +425,12 @@ const plugin = {
     registerTool({
       name: 'session_start',
       description:
-        'Start a persistent coding session on any engine; without `engine`, the configured default (Claude Code out of the box). Engines: claude for the Claude Code CLI, codex for the OpenAI Codex CLI, agy for the Google Antigravity CLI, grok for the xAI Grok Build CLI, opencode for the sst/opencode CLI, acp for any Agent Client Protocol agent (Kimi Code, dsh, OpenCode, Claude Code via an ACP adapter), or custom for any user-configured coding agent CLI.',
+        'Start a persistent coding session on any engine (`engine`; without it, the configured default, Claude Code out of the box). engine_capabilities says what each engine can do.',
       parameters: {
         type: 'object',
-        properties: SESSION_START_PROPERTIES,
+        // Operator settings (MCP_HIDDEN_SESSION_FIELDS) are left out of the schema; the
+        // handler passes every argument on, so a call that sends one is still honoured.
+        properties: MCP_SESSION_START_PROPERTIES,
       },
       execute: async (_id, args) => {
         const sanitized = { ...args };
@@ -374,29 +454,64 @@ const plugin = {
             type: 'string',
             enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
             description:
-              'Effort for this message. agy, grok and opencode pass it to the engine for this turn; on claude, high and above prefix the message with `ultrathink` (a persistent custom engine does the same for high and max). Other engines ignore it.',
+              "Effort for this message only. claude, codex, codex-app, agy, grok, cursor and opencode take it for this turn; an acp agent sets its nearest thought level (not sent to one with none); a persistent custom engine gets `ultrathink` in front for high and max; an a2a agent gets it in clawo's session extension and refuses the message without one. Other engines ignore it.",
           },
           plan: {
             type: 'boolean',
             description:
-              'Ask for a plan only: claude and persistent custom engines prefix the message with a plan-only instruction. The permission mode is unchanged (start with sandboxMode read-only to enforce it); other engines ignore this flag.',
+              "Ask for a plan only, this turn. An engine with a plan mode runs the turn in it and returns to the session mode; on the rest (codex, custom engines, an acp agent without one, an a2a agent without clawo's session extension) a plan-only instruction goes in front of the message, the permission mode unchanged (on codex and custom engines, start read-only with sandboxMode to enforce it; on an acp agent, permissionMode plan rejects the permission requests it sends). engine_capabilities says which.",
           },
           images: {
             type: 'array',
             items: { type: 'string' },
             description:
-              'Images to attach to this message: absolute paths of PNG, JPEG, GIF or WebP files of at most 20 MB, under the session directory, an addDir entry, or the temp directory. Taken by claude, codex, codex-app, grok and opencode; another engine refuses the message.',
+              'Images to attach to this message: absolute paths of PNG, JPEG, GIF or WebP files of at most 20 MB, under the session directory, an addDir entry, or the temp directory. Taken by claude, codex, codex-app, grok, opencode and cursor; another engine refuses the message.',
           },
-          timeout: { type: 'number', description: 'Timeout in ms (default 300000)' },
+          model: {
+            type: 'string',
+            description:
+              "The model for this message only; the session's own model is unchanged. Refused before the turn on an engine that cannot take a model per send (use session_switch_model there).",
+          },
+          timeout: {
+            type: 'number',
+            description:
+              "Timeout in ms (default 1800000; a command that starts long work, such as agy's /boost, and a mode default to their own)",
+          },
+          mode: {
+            type: ['string', 'object'],
+            description:
+              'Run this message as a mode: boost, teamwork, swarm, workflow (ultracode), best-of-n, deep-research, review or goal. "verb@route" picks the route ("boost@agy", "review@clawo"), or give the options {verb, route, engines, n, rounds, judges, level, judge, contract, worktree, timeoutMinutes}. route auto (default) takes the session\'s own engine where it has the mode natively and verified, else the defaults file\'s modes.<verb>.route, else a child session on an engine that has it (boost and teamwork on agy, workflow on Claude Code, deep-research on grok\'s ACP route — not for a session under a spend cap, which would see that run\'s spend only at its end), else clawo\'s own version on the workflow kernel, whose agents run on engines (any engines; given, clawo\'s route is taken). native, clawo, "<engine>[:<model>]" or "acp:<preset>" force one. The result carries mode: the route taken and why, the agents and their spend, a contract\'s verdict, the branch of a worktree run; output is its text (the whole text in mode.textPath past 20,000 characters). Default timeout per verb (boost 60 min, teamwork 240, review 30, …). Refused with plan or command, on a session with executor, swarm or jsonSchema.',
+            properties: {
+              verb: { type: 'string' },
+              route: { type: 'string' },
+              engines: { type: 'array', items: { type: 'string' } },
+              n: { type: 'number' },
+              rounds: { type: 'number' },
+              judges: { type: 'number' },
+              level: { type: 'string' },
+              worktree: { type: 'boolean' },
+              timeoutMinutes: { type: 'number' },
+            },
+          },
+          command: {
+            type: 'string',
+            description:
+              'An engine command for this message only ("/boost", "/teamwork", "/best-of-n", "review" on Codex): the message goes through it as through a turnCommand, or, where commands are calls of the engine\'s own (Codex, OpenCode), is its arguments. Checked against the session\'s command list before anything runs; one that needs a person or answers without a turn is refused. The messages waiting for the session wait for the next turn.',
+          },
+          awaitBackground: {
+            type: 'boolean',
+            description:
+              "Return once the background work this message's turn leaves running (a Claude workflow, a grok /deep-research run on acp:grok) has reported back, with the full text of the turns that report it, instead of with the launch reply. Default: the session's awaitBackground.",
+          },
           stream: {
             type: 'boolean',
             description:
-              'Collect text chunks as they arrive and include them in result.chunks[] (default false). Note: OpenClaw plugin SDK does not yet support mid-tool streaming to the caller, so chunks are buffered and returned with the final result.',
+              'Also return the text chunks, in the order they arrived, as result.chunks[] (default false). The turn reaches the caller as it runs regardless of this flag: as MCP progress notifications when the call carries a progressToken, as partial results on a host that takes them.',
           },
         },
         required: ['name', 'message'],
       },
-      execute: async (_id, args) => {
+      execute: async (_id, args, _signal, onUpdate) => {
         const wantChunks = args.stream as boolean | undefined;
         const chunks: string[] = [];
 
@@ -404,14 +519,18 @@ const plugin = {
           effort: args.effort as EffortLevel | undefined,
           plan: args.plan as boolean | undefined,
           images: args.images as string[] | undefined,
+          model: args.model as string | undefined,
           timeout: args.timeout as number | undefined,
-          // When stream:true, collect chunks into array for caller.
-          // True mid-tool streaming requires SDK-level support (not yet available).
+          ...(args.mode !== undefined ? { mode: args.mode as ModeSpec } : {}),
+          ...(args.command !== undefined ? { command: args.command as string } : {}),
+          ...(args.awaitBackground !== undefined ? { awaitBackground: args.awaitBackground as boolean } : {}),
           onChunk: wantChunks
             ? (chunk: string) => {
                 chunks.push(chunk);
               }
             : undefined,
+          // The turn as it runs, to a host that takes partial results.
+          onEvent: onUpdate ? partialResults(onUpdate) : undefined,
         });
         return {
           // A turn that failed (an error result, or an engine that exited mid-turn)
@@ -452,6 +571,7 @@ const plugin = {
           },
           customEngine: CUSTOM_ENGINE_OR_PRESET_SCHEMA,
           acpAgent: ACP_AGENT_SCHEMA,
+          a2aAgent: A2A_AGENT_SCHEMA,
         },
         required: ['name', 'engine'],
       },
@@ -464,6 +584,7 @@ const plugin = {
           maxChars: args.maxChars as number | undefined,
           customEngine: args.customEngine as Parameters<SessionManager['handoffSession']>[1]['customEngine'],
           acpAgent: args.acpAgent as Parameters<SessionManager['handoffSession']>[1]['acpAgent'],
+          a2aAgent: args.a2aAgent as Parameters<SessionManager['handoffSession']>[1]['a2aAgent'],
         });
         return { ok: true, ...result };
       },
@@ -525,14 +646,14 @@ const plugin = {
     registerTool({
       name: 'coding_session_status',
       description:
-        'Get detailed status of a coding session: context %, tokens, cost and spend cap, turns, tool calls, retries, start time and last activity',
+        'Get detailed status of a coding session: context %, tokens, cost and spend cap, turns, tool calls, retries, start time and last activity; the context breakdown when the engine gives one, and the last turns the engine started itself (engineTurns)',
       parameters: {
         type: 'object',
         properties: { name: { type: 'string', description: 'Session name' } },
         required: ['name'],
       },
       execute: async (_id, args) => {
-        const status = getManager().getStatus(args.name as string);
+        const status = await getManager().getStatusDetailed(args.name as string);
         return { ok: true, ...status };
       },
     });
@@ -567,7 +688,8 @@ const plugin = {
 
     registerTool({
       name: 'session_compact',
-      description: 'Compact a session to reclaim context window space',
+      description:
+        "Compact a session to reclaim context window space, after any message in flight. Returns when the compaction is done, with the token counts before and after where the engine reports them. On an engine that cannot compact, a turn summarizes the conversation and the next send starts a fresh conversation seeded with the summary (trigger 'fallback').",
       parameters: {
         type: 'object',
         properties: {
@@ -577,8 +699,8 @@ const plugin = {
         required: ['name'],
       },
       execute: async (_id, args) => {
-        await getManager().compactSession(args.name as string, args.summary as string | undefined);
-        return { ok: true };
+        const outcome = await getManager().compactSession(args.name as string, args.summary as string | undefined);
+        return { ...outcome };
       },
     });
 
@@ -602,7 +724,7 @@ const plugin = {
     registerTool({
       name: 'team_list',
       description:
-        "List the other active sessions as this session's teammates, with engine, idle/busy/paused state and turn count. Works on every engine; enableAgentTeams is not required.",
+        "List the other active sessions as this session's teammates, with engine, idle/busy/paused state and turn count. Works on every engine; enableAgentTeams is not required. Sessions that a council, autoloop or workflow run started belong to that run and are not listed.",
       parameters: {
         type: 'object',
         properties: { name: { type: 'string', description: 'Session name' } },
@@ -619,7 +741,7 @@ const plugin = {
     registerTool({
       name: 'team_send',
       description:
-        'Send a message to another active session through the cross-session inbox: delivered now if it is idle, queued if it is busy.',
+        'Send a message from a session to another member of the standing forum, as session_send_to does, with the summary "team message from <name>".',
       parameters: {
         type: 'object',
         properties: {
@@ -638,6 +760,49 @@ const plugin = {
         return { ok: true, ...result };
       },
     });
+
+    // ─── Tools: msg_send, msg_inbox, msg_who — as the agent that runs this server ─
+
+    for (const tool of MSG_TOOLS) {
+      registerTool({
+        name: tool.name,
+        // The identity note is said once, on msg_send; the other two point to it.
+        description:
+          tool.name === 'msg_send'
+            ? `${tool.description} Acts as the agent that runs this MCP server: an interactive Claude Code, Codex or Antigravity agent in a tmux pane, or the clawo session whose engine started it. From an orchestrator, use session_send_to.`
+            : `${tool.description} Acts as the same agent as msg_send.`,
+        parameters: tool.inputSchema as never,
+        execute: async (_id, args) => {
+          const { resolveCaller } = await import('./messaging/cli.js');
+          const caller = await resolveCaller();
+          if (!caller) {
+            throw new Error(
+              `${tool.name} acts as the agent running clawo's MCP server, and none was found (an interactive agent in a tmux pane, or a clawo session); from an orchestrator, use session_send_to`,
+            );
+          }
+          // msg_inbox is the caller's pull: what waits for it is handed over here.
+          const waiting = tool.name === 'msg_inbox' ? await caller.takeWaiting() : '';
+          const extra = waiting ? { waitingForYou: waiting } : {};
+          const list = (v: unknown): string[] =>
+            Array.isArray(v) ? v.map(String) : typeof v === 'string' ? v.split(/[\s,]+/).filter(Boolean) : [];
+          if (tool.name === 'msg_send') {
+            const r = await caller.send({
+              to: list(args.to),
+              text: String(args.text ?? ''),
+              ...(typeof args.summary === 'string' ? { summary: args.summary } : {}),
+              ...(args.re !== undefined ? { re: list(args.re) } : {}),
+            });
+            return { ok: true, you: caller.name, ...r, ...extra };
+          }
+          if (tool.name === 'msg_inbox') {
+            if (typeof args.id === 'string' && args.id)
+              return { ok: true, message: await caller.read(args.id), ...extra };
+            return { ok: true, you: caller.name, messages: await caller.inbox(args.all === true), ...extra };
+          }
+          return { ok: true, you: caller.name, members: await caller.who(), ...extra };
+        },
+      });
+    }
 
     // ─── Tool: session_update_tools ───────────────────────────────────────
 
@@ -684,7 +849,7 @@ const plugin = {
     registerTool({
       name: 'session_switch_model',
       description:
-        'Switch the model for a running session immediately. Restarts the session process with --resume so the new model takes effect on the next message while preserving conversation history.',
+        'Switch the model for a running session immediately, keeping the conversation. In place where the engine can (live: true); otherwise the session process restarts with --resume so the new model takes effect on the next message (live: false).',
       parameters: {
         type: 'object',
         properties: {
@@ -695,7 +860,142 @@ const plugin = {
       },
       execute: async (_id, args) => {
         const info = await getManager().switchModel(args.name as string, args.model as string);
-        return { ok: true, restarted: true, ...info };
+        return { ok: true, restarted: !info.live, ...info };
+      },
+    });
+
+    // ─── Tool: session_command ────────────────────────────────────────────
+
+    registerTool({
+      name: 'session_command',
+      description:
+        "List or run a session's engine commands — slash commands, skills, custom commands and engine RPCs (review, init, boost, …). `list` returns each command with whether it starts an agent turn; `run` runs one and returns its reply. A command that starts a turn waits for the message in flight; one that needs a person is refused. Fails on an engine whose sessions take no commands.",
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'Session name' },
+          action: { type: 'string', enum: ['list', 'run'], description: 'list the commands, or run one' },
+          command: { type: 'string', description: "`run`: the command, with or without its '/', e.g. review" },
+          args: { type: 'string', description: '`run`: its arguments, as one string' },
+          timeout: {
+            type: 'number',
+            description:
+              "`run`: timeout in ms (default: the command's own; else 1800000 for a command that runs a turn, and the engine's shorter default for one that does not)",
+          },
+        },
+        required: ['name', 'action'],
+      },
+      execute: async (_id, args) => {
+        const m = getManager();
+        if (args.action === 'list') return { ok: true, commands: await m.listSessionCommands(args.name as string) };
+        if (args.action !== 'run') throw new Error("action is 'list' or 'run'");
+        if (typeof args.command !== 'string' || !args.command.trim()) throw new Error('`run` needs a command');
+        const outcome = await m.runSessionCommand(args.name as string, args.command, args.args as string | undefined, {
+          timeout: args.timeout as number | undefined,
+        });
+        return { ...outcome };
+      },
+    });
+
+    // ─── Tool: engine_quota ───────────────────────────────────────────────
+
+    registerTool({
+      name: 'engine_quota',
+      description:
+        "Read how much of an engine account's usage quota is left — each usage window with its used or remaining percentage and reset time. For one engine, for the engine of a session, or for every engine clawo can read a quota for. Read it before batch work on a subscription engine.",
+      parameters: {
+        type: 'object',
+        properties: {
+          engine: {
+            type: 'string',
+            enum: ENGINE_TYPES,
+            description: 'The engine (default: every engine with a reader)',
+          },
+          name: { type: 'string', description: 'A session: the quota of the account it runs under' },
+        },
+      },
+      execute: async (_id, args) => {
+        const m = getManager();
+        if (typeof args.name === 'string' && args.name) {
+          const quota = await m.sessionQuota(args.name);
+          return {
+            ok: true,
+            quotas: quota ? [quota] : [],
+            unavailable: quota ? [] : [{ engine: m.getStatus(args.name).engine, reason: 'nothing to read now' }],
+          };
+        }
+        return { ok: true, ...(await m.engineQuota(args.engine as EngineType | undefined)) };
+      },
+    });
+
+    // ─── Tool: engine_capabilities ────────────────────────────────────────
+
+    registerTool({
+      name: 'engine_capabilities',
+      description:
+        "What each engine can do and how: engine commands (text/rpc), quota, side questions, rewinds, compaction, structured output and plan per send (native, or clawo's fallback built from what every engine has), per-send model, live model and effort switches, images, native goal, mid-turn steering, resume and fork, read-only enforcement, where each mode runs, and how an agent delegates (delegationChannels: its MCP tools, its shell, reply blocks). For one engine, every engine, or a live session. Read from the engine wrappers themselves.",
+      parameters: {
+        type: 'object',
+        properties: {
+          engine: { type: 'string', enum: ENGINE_TYPES, description: 'The engine (default: every engine)' },
+          name: { type: 'string', description: 'A session: what its live session can do' },
+        },
+      },
+      execute: async (_id, args) => {
+        const engines = await getManager().engineCapabilities({
+          ...(typeof args.engine === 'string' ? { engine: args.engine as EngineType } : {}),
+          ...(typeof args.name === 'string' && args.name ? { name: args.name } : {}),
+        });
+        return { ok: true, engines };
+      },
+    });
+
+    // ─── Tool: session_aside ──────────────────────────────────────────────
+
+    registerTool({
+      name: 'session_aside',
+      description:
+        "Ask a session a side question: answered from its conversation's context without adding to the conversation. On an engine with no side questions of its own, a throwaway read-only session of the same engine and model answers it from the conversation record, and is stopped after.",
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'Session name' },
+          question: { type: 'string', description: 'The question' },
+          timeout: { type: 'number', description: 'Timeout in ms (default 300000)' },
+        },
+        required: ['name', 'question'],
+      },
+      execute: async (_id, args) => {
+        const answer = await getManager().askAside(args.name as string, args.question as string, {
+          timeout: args.timeout as number | undefined,
+        });
+        return { ok: true, ...answer };
+      },
+    });
+
+    // ─── Tool: session_rewind ─────────────────────────────────────────────
+
+    registerTool({
+      name: 'session_rewind',
+      description:
+        "Rewind a session's conversation: drop its last N turns, or go back to a message, after any message in flight. `files: true` also restores the files those turns changed, where the engine can. On codex-app it is thread/revert (as codex_rollback): the conversation only. Fails on an engine that cannot rewind.",
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'Session name' },
+          turns: { type: 'number', minimum: 1, description: 'Turns to drop from the end' },
+          messageId: { type: 'string', description: "The engine's id of the message to go back to (instead of turns)" },
+          files: { type: 'boolean', description: 'Restore the files the dropped turns changed, too' },
+        },
+        required: ['name'],
+      },
+      execute: async (_id, args) => {
+        const outcome = await getManager().rewindSession(args.name as string, {
+          turns: args.turns as number | undefined,
+          messageId: args.messageId as string | undefined,
+          files: args.files as boolean | undefined,
+        });
+        return { ...outcome };
       },
     });
 
@@ -776,7 +1076,7 @@ const plugin = {
             type: 'string',
             description: 'The completion condition. Claude pursues this until satisfied, cleared, or session ends.',
           },
-          timeout: { type: 'number', description: 'Timeout in ms for the resulting turn (default 300000).' },
+          timeout: { type: 'number', description: 'Timeout in ms for the resulting turn (default 1800000).' },
         },
         required: ['name', 'objective'],
       },
@@ -796,7 +1096,7 @@ const plugin = {
         type: 'object',
         properties: {
           name: { type: 'string', description: 'Session name.' },
-          timeout: { type: 'number', description: 'Timeout in ms (default 300000).' },
+          timeout: { type: 'number', description: 'Timeout in ms (default 1800000).' },
         },
         required: ['name'],
       },
@@ -813,7 +1113,7 @@ const plugin = {
         type: 'object',
         properties: {
           name: { type: 'string', description: 'Session name.' },
-          timeout: { type: 'number', description: 'Timeout in ms (default 300000).' },
+          timeout: { type: 'number', description: 'Timeout in ms (default 1800000).' },
         },
         required: ['name'],
       },
@@ -836,7 +1136,7 @@ const plugin = {
           message: { type: 'string', description: 'Prompt to send after resuming.' },
           cwd: { type: 'string', description: 'Working directory to run codex in.' },
           model: { type: 'string', description: 'Override model (e.g. gpt-5.5).' },
-          timeout: { type: 'number', description: 'Timeout in ms (default 300000).' },
+          timeout: { type: 'number', description: 'Timeout in ms (default 1800000).' },
         },
         required: ['message'],
       },
@@ -938,7 +1238,7 @@ const plugin = {
     ] as const) {
       registerTool({
         name: `codex_goal_${action}`,
-        description: `${description} ${GOAL_SHAPE}`,
+        description: `${description} Returns { ok, goal }, as codex_goal_set.`,
         parameters: {
           type: 'object',
           properties: { name: { type: 'string', description: 'Session name (must be a codex-app session).' } },
@@ -1062,7 +1362,7 @@ const plugin = {
     registerTool({
       name: 'fanout_start',
       description:
-        "Run one task across N engine/model agents IN PARALLEL and collect their answers (optional synthesis): the way to have Claude Code, Codex, Antigravity and others review, analyse or compare the same thing at once. Each agent can have its own engine, model (the engine's own id, e.g. gpt-6.2-astra, gemini-4-neon-high), effort, cwd and sandboxMode. No rounds, votes, or worktrees — use council for isolated parallel edits. Runs in background; poll with fanout_status, whose results name each answer's file (outputFile) for reading long reports whole.",
+        "Run one task across N engine/model agents in parallel and collect their answers (optional synthesis): the way to have Claude Code, Codex, Antigravity and others review, analyse or compare the same thing at once. Each agent can have its own engine, model (the engine's own id, e.g. gpt-6.3-astra, gemini-4-neon-high), effort, cwd and sandboxMode, and run its turn as a mode or through an engine command (mode, command). No rounds, votes, or worktrees — use council for isolated parallel edits; agents that can write and share a directory take turns (workspaceLock), read-only ones run at once. Runs in background; poll with fanout_status, whose results name each answer's file (outputFile) for reading long reports whole.",
       parameters: {
         type: 'object',
         properties: {
@@ -1079,7 +1379,7 @@ const plugin = {
             type: 'array',
             maxItems: 64,
             description:
-              "Agent specs: { name, engine?, model?, effort?, prompt?, persona?, cwd?, baseUrl?, permissionMode?, sandboxMode?, customEngine?, acpAgent? }. cwd gives an agent its own working directory (absolute, or relative to projectDir); agents that all write code need one each, or they edit the same files. permissionMode uses each engine's own permission handling as in session_start; workers that must not write should set sandboxMode to read-only. sandboxMode uses the same values and per-engine behavior as session_start.",
+              "Agent specs: { name, engine?, model?, effort?, prompt?, persona?, cwd?, baseUrl?, permissionMode?, sandboxMode?, customEngine?, acpAgent?, a2aAgent?, mode?, command? }. cwd gives an agent its own working directory (absolute, or relative to projectDir); agents that all write code need one each, or they edit the same files. permissionMode uses each engine's own permission handling as in session_start; workers that must not write should set sandboxMode to read-only. sandboxMode uses the same values and per-engine behavior as session_start. mode runs an agent's turn as a mode (boost, best-of-n, review, …) and command through an engine command, as session_send does.",
             items: {
               type: 'object',
               properties: {
@@ -1091,7 +1391,7 @@ const plugin = {
                 model: {
                   type: 'string',
                   description:
-                    "The engine's own model id (claude-fable-5-2, gpt-6.2-astra, gemini-4-neon-high, …) or a clawo alias; passed to the engine as given, and an id the engine does not know fails that agent's turn with the engine's error.",
+                    "The engine's own model id (claude-fable-5-2, gpt-6.3-astra, gemini-4-neon-high, …) or a clawo alias; passed to the engine as given, and an id the engine does not know fails that agent's turn with the engine's error.",
                 },
                 effort: { type: 'string', enum: EFFORT_LEVELS },
                 prompt: {
@@ -1142,6 +1442,18 @@ const plugin = {
                     'Same values and per-engine behavior as session_start. Use read-only for workers that must not write.',
                 },
                 acpAgent: ACP_AGENT_ID_SCHEMA,
+                fallbackEngines: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description:
+                    'Engines the agent goes on on when its turn, or its goal, hits a usage limit, as session_start fallbackEngines.',
+                },
+                a2aAgent: A2A_AGENT_ID_SCHEMA,
+                mode: MEMBER_MODE_SCHEMA,
+                command: {
+                  ...MEMBER_COMMAND_SCHEMA,
+                  description: `${MEMBER_COMMAND_SCHEMA.description} A goal agent (objective) takes it on each of clawo's goal turns, not on Claude Code or Codex.`,
+                },
               },
               required: ['name'],
             },
@@ -1165,6 +1477,11 @@ const plugin = {
             ...ACP_AGENT_ID_SCHEMA,
             description: 'With synthesisEngine "acp": the ACP agent preset the synthesis pass starts.',
           },
+          synthesisA2aAgent: {
+            ...A2A_AGENT_ID_SCHEMA,
+            description:
+              'With synthesisEngine "a2a": the A2A agent (a preset id or its URL) the synthesis pass talks to.',
+          },
           agentTimeoutMs: {
             type: 'number',
             description:
@@ -1172,6 +1489,12 @@ const plugin = {
           },
           maxTurnsPerAgent: { type: 'number', description: 'Max agent loop turns (default 30).' },
           maxBudgetUsd: { type: 'number', description: 'Per-agent spend cap (USD).' },
+          workspaceLock: {
+            type: 'string',
+            enum: ['serialize', 'off'],
+            description:
+              "serialize (default): agents that can write and share a workspace (one git work tree, or one directory outside git) take turns, so they never edit the same files at once; read-only agents (sandboxMode read-only) and agents each in a directory of their own run in parallel. off: writable agents in one workspace run in parallel too, and may overwrite each other's edits.",
+          },
         },
         required: ['task', 'projectDir', 'agents'],
       },
@@ -1184,10 +1507,12 @@ const plugin = {
           synthesisModel: args.synthesisModel as string | undefined,
           synthesisEngine: args.synthesisEngine as FanoutConfig['synthesisEngine'],
           synthesisAcpAgent: args.synthesisAcpAgent as string | undefined,
+          synthesisA2aAgent: args.synthesisA2aAgent as string | undefined,
           agentTimeoutMs: args.agentTimeoutMs as number | undefined,
           maxTurnsPerAgent: args.maxTurnsPerAgent as number | undefined,
           maxBudgetUsd: args.maxBudgetUsd as number | undefined,
           ...(args.forum ? { forum: args.forum as FanoutConfig['forum'] } : {}),
+          ...(args.workspaceLock ? { workspaceLock: args.workspaceLock as FanoutConfig['workspaceLock'] } : {}),
         });
         return { ok: true, ...session, note: 'Fan-out running in background. Poll with fanout_status.' };
       },
@@ -1207,7 +1532,8 @@ const plugin = {
 
     registerTool({
       name: 'fanout_abort',
-      description: 'Abort a running fan-out by id (already-started agents finish; synthesis is skipped).',
+      description:
+        'Abort a running fan-out by id: agents not yet started are not started, those mid-turn are stopped, and the synthesis is skipped.',
       parameters: {
         type: 'object',
         properties: { id: { type: 'string', description: 'Fan-out id from fanout_start.' } },
@@ -1231,19 +1557,20 @@ const plugin = {
           spec: {
             type: 'object',
             description:
-              'WorkflowSpec: { name, nodes[], cwd?, contract?, maxNodeVisits? }. See skills/references/workflow.md for the node shapes.',
+              "WorkflowSpec: { name, nodes[], cwd?, contract?, maxNodeVisits? }. See skills/references/workflow.md for the node shapes. An agent node, a fanout or council agent and a map agent take mode (its turn runs as a mode) or command (through an engine command), as session_send does; a goal node, and a fanout goal agent, take command (on each of clawo's goal turns) and no mode.",
           },
           template: {
             type: 'string',
-            enum: ['solve', 'council', 'fanout', 'goal'],
+            enum: ['solve', 'council', 'fanout', 'goal', ...MODE_TEMPLATE_NAMES],
             description:
-              'Build a built-in workflow instead of supplying `spec`. `solve` = triage → implement → review → verify → repair-until-green. `goal` = a /goal on one Codex thread or Claude Code session (`task` is the objective) → verify → repair on the same thread.',
+              "Build a built-in workflow instead of supplying `spec`. `solve` = triage → implement → review → verify → repair-until-green. `goal` = a /goal on one Codex thread or Claude Code session (`task` is the objective) → verify → repair on the same thread. `mode-boost`, `mode-teamwork`, `mode-best-of-n`, `mode-deep-research` and `mode-review` = clawo's own versions of those modes, agents on any engines (see `modeOptions`).",
           },
           task: { type: 'string', description: 'Task text, when using `template`.' },
           agents: {
             type: 'array',
             maxItems: 64,
-            description: 'Agents for the template: { name, engine?, model?, effort?, persona?, acpAgent? }.',
+            description:
+              "Agents for the template: { name, engine?, model?, effort?, persona?, acpAgent?, a2aAgent?, mode?, command? }. mode runs an agent's turn as a mode and command through an engine command, as session_send does (council, fanout, and solve's scouts).",
             items: {
               type: 'object',
               properties: {
@@ -1253,6 +1580,9 @@ const plugin = {
                 effort: { type: 'string', enum: EFFORT_LEVELS },
                 persona: { type: 'string' },
                 acpAgent: ACP_AGENT_ID_SCHEMA,
+                a2aAgent: A2A_AGENT_ID_SCHEMA,
+                mode: MEMBER_MODE_SCHEMA,
+                command: MEMBER_COMMAND_SCHEMA,
               },
               required: ['name'],
             },
@@ -1270,6 +1600,9 @@ const plugin = {
                 effort: { type: 'string', enum: EFFORT_LEVELS },
                 persona: { type: 'string' },
                 acpAgent: ACP_AGENT_ID_SCHEMA,
+                a2aAgent: A2A_AGENT_ID_SCHEMA,
+                mode: MEMBER_MODE_SCHEMA,
+                command: MEMBER_COMMAND_SCHEMA,
               },
               required: ['name'],
             },
@@ -1282,6 +1615,7 @@ const plugin = {
               engine: { type: 'string', enum: ENGINE_TYPES },
               model: { type: 'string' },
               acpAgent: ACP_AGENT_ID_SCHEMA,
+              a2aAgent: A2A_AGENT_ID_SCHEMA,
             },
           },
           humanGate: { type: 'boolean', description: '`solve` only: park for approval before writing anything.' },
@@ -1293,13 +1627,13 @@ const plugin = {
           forum: {
             type: ['boolean', 'object'],
             description:
-              '`fanout` template: a forum the agents share while they work (true, or a forum config). A spec sets the same with `forum` at its top level; see workflow.md.',
+              "Any template: a forum the run's agents share while they work (true, or a forum config). The `council` template's seats have one unless false. A spec sets the same with `forum` at its top level; see workflow.md.",
           },
           isolation: {
             type: 'string',
             enum: ['worktree'],
             description:
-              "`solve` / `goal`: run in a git worktree of the repository's HEAD. What the run leaves is committed to a local branch clawo/<runId> when it ends (verified or not; nothing is pushed), and the caller's checkout is never written. A spec sets the same with `isolation` at its top level.",
+              "`solve` / `goal` / writing `mode-*`: run in a git worktree of the repository's HEAD. What the run leaves is committed to a local branch clawo/<runId> when it ends (verified or not; nothing is pushed), and the caller's checkout is never written. A spec sets the same with `isolation` at its top level.",
           },
           maxRounds: { type: 'number', description: '`council` only: max collaboration rounds (default 15).' },
           maxRepairs: {
@@ -1310,9 +1644,13 @@ const plugin = {
             type: 'string',
             enum: GOAL_ENGINES.filter((e) => e !== 'codex-app'),
             description:
-              '`goal` only: who runs the goal. Codex and Claude Code run their own goal loop; on agy, grok, opencode and acp clawo runs it turn by turn. Default: the configured default engine.',
+              "`goal` only: who runs the goal. Codex and Claude Code run their own goal loop; on agy, grok, cursor, opencode, acp and a2a clawo runs it turn by turn, or the engine's own loop with nativeGoal. Default: the configured default engine.",
           },
           acpAgent: { ...ACP_AGENT_ID_SCHEMA, description: '`goal` with engine acp: the ACP agent preset.' },
+          a2aAgent: {
+            ...A2A_AGENT_ID_SCHEMA,
+            description: '`goal` with engine a2a: the A2A agent, a preset id or its URL.',
+          },
           model: { type: 'string', description: "`goal` only: model (default: the engine's own)." },
           claudeAccount: {
             type: 'string',
@@ -1320,55 +1658,75 @@ const plugin = {
               '`goal` on Claude Code: the account to run under, or `auto` for the rotation; at a usage limit the goal moves to the next account.',
           },
           tokenBudget: { type: 'number', description: '`goal` only: tokens the goal may spend.' },
+          nativeGoal: {
+            type: 'boolean',
+            description:
+              "`goal` only: run the engine's own goal loop instead of clawo's turn loop, on an engine that has one (agy, grok, cursor, opencode 2); refused where it has none. Claude Code and Codex run their own loop either way.",
+          },
+          fallbackEngines: {
+            type: 'array',
+            items: { type: 'string' },
+            description:
+              '`goal` only: engines the goal goes on on, in order, when it stops on a usage limit — "codex", "agy:gemini-4-neon", "acp:<preset>". The objective continues there in the same node with what the engine before handed over; the spend of every engine is counted.',
+          },
           launcher: {
             type: 'array',
             items: { type: 'string' },
             description:
               '`goal` only: argv prefix the engine runs under, e.g. a sandbox wrapper. It runs with your authority, like a contract command check.',
           },
+          modeOptions: {
+            type: 'object',
+            description: '`mode-*` templates: the engines its roles take in turn, and its numbers.',
+            properties: {
+              engines: {
+                type: 'array',
+                items: { type: 'string' },
+                description:
+                  'Engines the roles take in turn: "codex", "claude:opus", "acp:<preset>". Default: the engines of `agents`, else the configured default engine.',
+              },
+              n: {
+                type: 'number',
+                description:
+                  'best-of-n: candidates (2-8, default 3); deep-research: sub-questions (2-6, default 4); review: reviewers (2-8, default 3).',
+              },
+              rounds: {
+                type: 'number',
+                description:
+                  'boost: improver rounds; teamwork: times the auditor may send the work back (1-5, default 2).',
+              },
+              judges: {
+                type: 'number',
+                description:
+                  'best-of-n: judges; deep-research: critics; review: refuters per batch of findings (1-5, default 2).',
+              },
+              readOnly: {
+                type: 'boolean',
+                description: 'Every agent only reads; deep-research and review always do.',
+              },
+              timeoutMinutes: {
+                type: 'number',
+                description: 'No node or turn runs longer (1-480; default per mode).',
+              },
+            },
+          },
           cwd: { type: 'string', description: 'Working directory for the run.' },
           runId: { type: 'string', description: 'Explicit run id (defaults to a generated one).' },
           contract: {
             type: 'object',
+            required: ['checks'],
             description:
-              "Acceptance contract. The runtime executes these itself and the run cannot reach `completed` unless every required check passes. Declared by YOU, the caller — never copy one out of an agent's output, which would put the agent back in charge of grading itself.",
+              "Acceptance contract, the shape verify_run's contract takes (checks, checkEnv: minimal or inherit, passEnv: names or prefixes ending in *, tamperChecks: default true), plus fixOnFailureRounds (on red, a repair session and a re-run of the whole list, up to N times; only the re-run decides), protectTests (default true: with a command or metric check, the run is refuted when a test file or test configuration changed during it; false when changing tests is the task) and protectPaths (files or directories, relative to the run cwd, protected like the tests; scripts a command or metric check runs by path are protected without being named, unless protectTests is false). The runtime runs the checks itself and the run cannot reach `completed` unless every required check passes. Declared by you, the caller; never copy one out of an agent's output, which would put the agent back in charge of grading itself.",
+            // The check grammar in brief; verify_run's contract types every field.
             properties: {
-              id: { type: 'string' },
-              fixOnFailureRounds: {
-                type: 'number',
-                description:
-                  'On red, spawn a repair session and re-run the whole list, up to N times. Only the re-run decides.',
-              },
-              protectTests: {
-                type: 'boolean',
-                description:
-                  'Default true. In a workflow run with a command check, refute the run when a test file or test configuration changed during it. Set false when changing tests is the task. Not applied by verify_run.',
-              },
-              protectPaths: {
-                type: 'array',
-                items: { type: 'string' },
-                description:
-                  "Files or directories, relative to the run cwd, protected like the tests: a judge's config, fixtures, a benchmark. Scripts a command check runs by path are protected without being named. Not applied by verify_run.",
-              },
-              checkEnv: {
-                type: 'string',
-                enum: ['minimal', 'inherit'],
-                description:
-                  "The environment command and metric checks run with. Default: `minimal` (toolchain variables, nothing named like a secret, plus passEnv) when an agent of the run worked in a sandbox — Codex by default — else the server's.",
-              },
-              passEnv: {
-                type: 'array',
-                items: { type: 'string' },
-                description:
-                  'Variables a minimal check environment also passes: names, or prefixes ending in * (AWS_*).',
-              },
               checks: {
                 type: 'array',
                 minItems: 1,
-                items: CHECK_ITEM_SCHEMA,
+                description:
+                  'Each {type, required (default true), timeoutMs, …}: command {cmd, args, cwd, expectExit, mustFailOnBase, canary}, http {url, expectStatus}, screenshot {url, viewports: [{width, height, label}]}, diff_policy {maxFiles, forbidPaths, requirePaths}, file {path, exists, matches}, metric {cmd, args, cwd, json or pattern, direction, min, max, minDelta, maxRegression}. cmd is argv only, no shell string.',
+                items: { type: 'object', properties: { type: CHECK_ITEM_SCHEMA.properties.type }, required: ['type'] },
               },
             },
-            required: ['checks'],
           },
         },
         required: [],
@@ -1382,7 +1740,13 @@ const plugin = {
           if (!task) throw new Error('workflow_start needs `spec`, or `template` with `task`');
           const agents = (args.agents as SolveArgs['scouts']) ?? [{ name: 'agent' }];
           if (template === 'council') {
-            spec = councilWorkflow({ task, cwd, agents, maxRounds: args.maxRounds as number | undefined });
+            spec = councilWorkflow({
+              task,
+              cwd,
+              agents,
+              maxRounds: args.maxRounds as number | undefined,
+              ...(args.forum === undefined ? {} : { forum: args.forum as boolean }),
+            });
           } else if (template === 'fanout') {
             spec = fanoutWorkflow({
               task,
@@ -1392,6 +1756,30 @@ const plugin = {
               ...(typeof args.maxBudgetUsd === 'number' ? { maxBudgetUsd: args.maxBudgetUsd } : {}),
               ...(args.forum ? { forum: args.forum as boolean } : {}),
             });
+          } else if (modeTemplateVerb(template)) {
+            const verb = modeTemplateVerb(template)!;
+            const opts = (args.modeOptions ?? {}) as Record<string, unknown>;
+            const num = (v: unknown, fallback: number) => (typeof v === 'number' ? v : fallback);
+            const defaults = modeTemplateDefaults(verb);
+            // The engines given, else the agents' engines, else the configured default.
+            const given = Array.isArray(opts.engines)
+              ? (opts.engines as unknown[]).filter((e): e is string => typeof e === 'string')
+              : [];
+            const fromAgents = (args.agents as SolveArgs['scouts'] | undefined)?.filter((a) => a.engine) ?? [];
+            const engines = given.length ? given : fromAgents.map((a) => modeEngineEntry(a));
+            spec = MODE_TEMPLATES[verb]!({
+              task,
+              cwd: cwd ?? process.cwd(),
+              engines: engines.length ? engines : [defaultEngine()],
+              n: num(opts.n, defaults.n),
+              rounds: num(opts.rounds, defaults.rounds),
+              judges: num(opts.judges, defaults.judges),
+              ...(args.contract ? { contract: args.contract as never } : {}),
+              worktree: args.isolation === 'worktree',
+              readOnly: opts.readOnly === true,
+              timeoutMinutes: num(opts.timeoutMinutes, defaults.timeoutMinutes),
+              ...(typeof args.maxBudgetUsd === 'number' ? { maxBudgetUsd: args.maxBudgetUsd } : {}),
+            });
           } else if (template === 'goal') {
             spec = goalWorkflow({
               task,
@@ -1399,9 +1787,12 @@ const plugin = {
               contract: args.contract as never,
               engine: args.engine as GoalArgs['engine'],
               acpAgent: args.acpAgent as string | undefined,
+              a2aAgent: args.a2aAgent as string | undefined,
               model: args.model as string | undefined,
               ...(typeof args.claudeAccount === 'string' ? { claudeAccount: args.claudeAccount } : {}),
               tokenBudget: args.tokenBudget as number | undefined,
+              ...(args.nativeGoal === true ? { nativeGoal: true } : {}),
+              ...(Array.isArray(args.fallbackEngines) ? { fallbackEngines: args.fallbackEngines as string[] } : {}),
               launcher: args.launcher as string[] | undefined,
               maxRepairs: args.maxRepairs as number | undefined,
               ...(args.isolation ? { isolation: args.isolation as 'worktree' } : {}),
@@ -1418,7 +1809,14 @@ const plugin = {
               maxRepairs: args.maxRepairs as number | undefined,
               ...(args.isolation ? { isolation: args.isolation as 'worktree' } : {}),
               ...(typeof args.maxBudgetUsd === 'number' ? { maxBudgetUsd: args.maxBudgetUsd } : {}),
+              // On a forum a reviewer named like a scout gets a name of its own.
+              ...(args.forum ? { forum: args.forum as WorkflowSpec['forum'] } : {}),
             });
+          }
+          // The fan-out and council templates take the forum themselves (a council
+          // checks its seat names); for the others it is the spec's top-level forum.
+          if (template !== 'council' && template !== 'fanout' && args.forum) {
+            spec = { ...spec, forum: args.forum as WorkflowSpec['forum'] };
           }
         }
         const record = await getManager().workflowStart(spec, {
@@ -1467,7 +1865,7 @@ const plugin = {
           nodes: record.nodes,
           consensusVotes: record.consensusVotes,
           // The same run, answered three ways that are kept apart.
-          ...runReport(record),
+          ...runReport(record, { detached: runIsDetached(record) }),
           events: limit ? readKernelEvents(record.runId, limit) : undefined,
         };
       },
@@ -1552,7 +1950,7 @@ const plugin = {
     registerTool({
       name: 'workflow_steer',
       description:
-        "Queue a correction for a running workflow. The text is prepended to the next agent node's prompt — corrections belong before the task, not after it.",
+        "Queue a correction for a running workflow. The text goes in front of the next agent or goal node's prompt — corrections belong before the task, not after it — and a goal that is running gets it in its turn. It is also posted on the run's forum as the user's (`FIX: …`), so agents running on a run with a forum get it at once. Returns steered: false when the run is not live in this process.",
       parameters: {
         type: 'object',
         properties: { runId: { type: 'string' }, text: { type: 'string' } },
@@ -1567,11 +1965,11 @@ const plugin = {
     registerTool({
       name: 'workflow_forum',
       description:
-        "Read or post to a workflow run's forum, the board of titled posts its agents share when the spec sets `forum`. `list` returns every post's title, author, tags and score; `read` one post in full; `post` adds one (as `orchestrator` unless `as` names someone), which agents get by the forum's push rules; `metrics` returns posts by agent and tag, ASKs with the time to their first answer, open ASKs, and how long each post that names an agent took to reach it.",
+        "Read or post to a workflow run's forum, the board of titled posts its agents share when the spec sets `forum`. Every run also keeps its runtime's posts there — steers, each agent's output (`DONE: <agent> output`), a gate's question and answer, the verifier's verdict — so `list`, `read` and `metrics` work on any run, and on a session forum (`fm-…`). `list` returns every post's title, author, authority (who it speaks for, as the forum's ledger has it), tags and score; `read` one post in full; `post` adds one to a run whose agents are on a forum, as the orchestrator by default or as the user (`author`), which agents get by the forum's push rules, and returns it with notes for its poster; `metrics` returns posts by agent and tag, the runtime's posts apart, ASKs with the time to their first answer, open ASKs, and how long each post that names an agent took to reach it.",
       parameters: {
         type: 'object',
         properties: {
-          runId: { type: 'string' },
+          runId: { type: 'string', description: 'The run id, or for list/read/metrics a session forum id (fm-…).' },
           action: { type: 'string', enum: ['list', 'read', 'post', 'metrics'] },
           postId: { type: 'string', description: 'For `read`: the post id, e.g. p00012.' },
           title: {
@@ -1580,7 +1978,26 @@ const plugin = {
               'For `post`: a title starting with a tag (WIN, FAIL, ASK, FIX, DONE, …); @name addresses an agent.',
           },
           body: { type: 'string', description: 'For `post`: the body.' },
-          as: { type: 'string', description: 'For `post`: the author name (default orchestrator).' },
+          author: {
+            type: 'string',
+            enum: ['orchestrator', 'user'],
+            description:
+              "For `post`: who it speaks for. `orchestrator` (default): the run's orchestrator. `user`: the person who started the run, such as an answer to an agent's ASK @user.",
+          },
+          re: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'For `post`: the ids of the posts it answers, e.g. ["p00012"].',
+          },
+          to: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'For `post`: the agents it is for, beside those named with @name in its text.',
+          },
+          as: {
+            type: 'string',
+            description: 'For `post`: post as this agent instead; `user` and `orchestrator` are the same as `author`.',
+          },
         },
         required: ['runId', 'action'],
       },
@@ -1593,6 +2010,9 @@ const plugin = {
           title: args.title as string | undefined,
           body: args.body as string | undefined,
           as: args.as as string | undefined,
+          author: args.author as string | undefined,
+          re: args.re as string[] | string | undefined,
+          to: args.to as string[] | string | undefined,
         }),
       }),
     });
@@ -1600,15 +2020,23 @@ const plugin = {
     registerTool({
       name: 'workflow_approve',
       description:
-        'Answer a workflow parked at a human_gate node. A run parked before a server restart is resumed with the answer attached.',
+        "Answer a workflow parked at a human_gate node. A run parked before a server restart is resumed with the answer attached. The answer is posted on the run's forum as the user's (DONE: approved / FAIL: rejected, answering the gate's ASK @user); `comment` is its body, and is also handed to the next agent as a steer.",
       parameters: {
         type: 'object',
-        properties: { runId: { type: 'string' }, approved: { type: 'boolean' } },
+        properties: {
+          runId: { type: 'string' },
+          approved: { type: 'boolean' },
+          comment: { type: 'string', description: 'Why, or what the next agent should know; optional.' },
+        },
         required: ['runId', 'approved'],
       },
       execute: async (_id, args) => ({
         ok: true,
-        ...(await getManager().workflowApprove(args.runId as string, args.approved as boolean)),
+        ...(await getManager().workflowApprove(
+          args.runId as string,
+          args.approved as boolean,
+          typeof args.comment === 'string' ? args.comment : undefined,
+        )),
       }),
     });
 
@@ -1632,24 +2060,9 @@ const plugin = {
           contract: {
             type: 'object',
             description:
-              "Acceptance contract. The runtime executes these itself, once, and the bundle's `passed` is true only when every required check passes. Declared by YOU, the caller — never copy one out of an agent's output, which would put the agent back in charge of grading itself.",
+              "Acceptance contract. The runtime executes these itself, once, and the bundle's `passed` is true only when every required check passes. Declared by you, the caller; never copy one out of an agent's output, which would put the agent back in charge of grading itself. A workflow contract's fixOnFailureRounds, protectTests and protectPaths are not applied here.",
             properties: {
               id: { type: 'string' },
-              fixOnFailureRounds: {
-                type: 'number',
-                description: 'Ignored by verify_run, which spawns no repair session. Applies inside workflow runs.',
-              },
-              protectTests: {
-                type: 'boolean',
-                description:
-                  'Default true. In a workflow run with a command check, refute the run when a test file or test configuration changed during it. Set false when changing tests is the task. Not applied by verify_run.',
-              },
-              protectPaths: {
-                type: 'array',
-                items: { type: 'string' },
-                description:
-                  "Files or directories, relative to the run cwd, protected like the tests: a judge's config, fixtures, a benchmark. Scripts a command check runs by path are protected without being named. Not applied by verify_run.",
-              },
               checkEnv: {
                 type: 'string',
                 enum: ['minimal', 'inherit'],
@@ -1661,6 +2074,11 @@ const plugin = {
                 items: { type: 'string' },
                 description:
                   'Variables a minimal check environment also passes: names, or prefixes ending in * (AWS_*).',
+              },
+              tamperChecks: {
+                type: 'boolean',
+                description:
+                  'Default true for command checks: probe recognised test runners with a failing canary test and flag non-test source files adding test-runner references.',
               },
               checks: {
                 type: 'array',
@@ -1689,7 +2107,7 @@ const plugin = {
     registerTool({
       name: 'council_start',
       description:
-        'Start a multi-agent council that collaborates on a task using git worktree isolation, round-based execution, and consensus voting. Each agent can use its own engine and model. Runs in background; poll with council_status.',
+        "Start a multi-agent council that collaborates on a task using git worktree isolation, round-based execution, and consensus voting. Each agent can use its own engine and model, and run its turns as a mode or through an engine command (mode, command). The seats share the run's forum: each round report is posted there, and seats ask each other and post reviews on it. Runs in background; poll with council_status.",
       parameters: {
         type: 'object',
         properties: {
@@ -1713,6 +2131,13 @@ const plugin = {
                 baseUrl: { type: 'string', description: 'Custom API endpoint (for proxy)' },
                 customEngine: CUSTOM_ENGINE_OR_PRESET_SCHEMA,
                 acpAgent: ACP_AGENT_ID_SCHEMA,
+                fallbackEngines: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description:
+                    "Engines the seat's session goes on on when a turn hits a usage limit, as session_start fallbackEngines.",
+                },
+                a2aAgent: A2A_AGENT_ID_SCHEMA,
                 effort: {
                   type: 'string',
                   enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'auto'],
@@ -1722,6 +2147,8 @@ const plugin = {
                   type: 'boolean',
                   description: 'Per-agent ultracode / dynamic workflows (claude engine only).',
                 },
+                mode: MEMBER_MODE_SCHEMA,
+                command: MEMBER_COMMAND_SCHEMA,
               },
               required: ['name', 'emoji', 'persona'],
             },
@@ -1734,6 +2161,11 @@ const plugin = {
             type: 'string',
             enum: ['acceptEdits', 'bypassPermissions', 'default', 'manual', 'dontAsk', 'plan', 'auto'],
             description: 'Default permission mode for council agents (default: bypassPermissions)',
+          },
+          forum: {
+            type: ['boolean', 'object'],
+            description:
+              "The seats' run forum (default on; false turns it off; or a forum config, see workflow.md). It is off, with a warning, when an agent name cannot be a forum name (letters, digits, '.', '_', '-'; not user or orchestrator).",
           },
         },
         required: ['task', 'projectDir'],
@@ -1754,7 +2186,9 @@ const plugin = {
           defaultPermissionMode: args.defaultPermissionMode as CouncilConfig['defaultPermissionMode'],
         };
 
-        const session = await getManager().councilStart(args.task as string, config);
+        const session = await getManager().councilStart(args.task as string, config, {
+          ...(args.forum === undefined ? {} : { forum: args.forum as boolean }),
+        });
         return { ok: true, ...session, note: 'Council running in background. Poll with council_status.' };
       },
     });
@@ -1799,7 +2233,7 @@ const plugin = {
     registerTool({
       name: 'council_inject',
       description:
-        'Inject a user message into the next round of a running council. The message will be appended to all agent prompts in the next round; a second inject before that round replaces the first. The council must be running in this process.',
+        "Send the user's message to a council that has not finished. It is posted on the run's forum as the user, and every agent's next round prompt carries it under '## User Injection'; agents on the forum that are running now are also handed it mid-turn where their engine allows. Messages add up: a second inject does not replace the first. Works from any process; the result names the post.",
       parameters: {
         type: 'object',
         properties: {
@@ -1809,8 +2243,8 @@ const plugin = {
         required: ['id', 'message'],
       },
       execute: async (_id, args) => {
-        getManager().councilInject(args.id as string, args.message as string);
-        return { ok: true };
+        const { postId } = getManager().councilInject(args.id as string, args.message as string);
+        return { ok: true, postId };
       },
     });
 
@@ -1819,7 +2253,7 @@ const plugin = {
     registerTool({
       name: 'council_review',
       description:
-        'Review a completed council session. Returns a structured report of all changed files, branches, worktrees, plan.md status, review files, and agent summaries. Does not modify any state — purely informational. Use this before deciding to accept or reject.',
+        "Review a completed council session. Returns a structured report of all changed files, branches, worktrees, plan.md status, review files, the reviews the agents posted on the run's forum (forumReviews), and agent summaries. Does not modify any state — purely informational. Use this before deciding to accept or reject.",
       parameters: {
         type: 'object',
         properties: { id: { type: 'string', description: 'Council session ID' } },
@@ -1853,7 +2287,7 @@ const plugin = {
     registerTool({
       name: 'council_reject',
       description:
-        'Reject council work and provide feedback. Rewrites plan.md with rejection feedback and commits it. Does NOT delete any worktrees or branches — the council can be restarted to retry. Use this when the council output is incomplete or broken.',
+        'Reject council work and provide feedback. Rewrites plan.md with rejection feedback and commits it. Does not delete any worktrees or branches — the council can be restarted to retry. Use this when the council output is incomplete or broken.',
       parameters: {
         type: 'object',
         properties: {
@@ -1876,7 +2310,7 @@ const plugin = {
     registerTool({
       name: 'session_send_to',
       description:
-        'Send a cross-session message from one session to another. If the target is idle, the message is delivered immediately. If busy, it is queued in the inbox for later delivery. Use "*" as target to broadcast to all other sessions.',
+        'Send a message from a session to another member of the standing forum: a session of this or another clawo process, an interactive Claude Code, Codex or Antigravity agent in a terminal, or a remote agent. It is handed over as soon as the recipient can take it: mid-turn where its engine takes it (Claude Code, codex-app, OpenCode 2, agy and Codex with clawo hooks), as a turn of its own when it is idle, or with its next turn. The recipient answers with a <new-forum-post> block in its reply (or clawo msg reply), and the answer comes back the same way, waking an idle sender. Use "*" to send to every other session of this server. Sessions that a council, autoloop or workflow run started are refused: reach them with workflow_forum post on their run.',
       parameters: {
         type: 'object',
         properties: {
@@ -1902,7 +2336,8 @@ const plugin = {
 
     registerTool({
       name: 'session_inbox',
-      description: 'Read inbox messages for a session. Returns unread messages by default.',
+      description:
+        'Read the messages sent to a session (the newest 200), unread only by default. Reading does not mark them read; a message counts as read once it was handed to the session.',
       parameters: {
         type: 'object',
         properties: {
@@ -1925,7 +2360,7 @@ const plugin = {
     registerTool({
       name: 'session_deliver_inbox',
       description:
-        'Deliver all queued inbox messages to an idle session. Call this when a session finishes a task to process waiting messages.',
+        'Deliver all unread inbox messages to a session in one turn, each in its own envelope; they count as read once the turn has started. Call this when a session finishes a task to process waiting messages. Fails, leaving them unread, when the turn cannot start (spend cap reached).',
       parameters: {
         type: 'object',
         properties: { name: { type: 'string', description: 'Session name' } },
@@ -1942,7 +2377,7 @@ const plugin = {
     registerTool({
       name: 'ultraplan_start',
       description:
-        'Start an Ultraplan session: a dedicated Opus planning session that explores your project for up to 30 minutes and produces a detailed implementation plan. Runs in background.',
+        "Start an Ultraplan session: a dedicated Opus planning session that explores your project for up to 30 minutes and produces a detailed implementation plan. Runs in background. The planner is `planner` on the run's forum: it asks the user there (`ASK @user: …`) when something must be decided; ultraplan_status lists those as openAsks, and workflow_forum post answers one.",
       parameters: {
         type: 'object',
         properties: {
@@ -1950,6 +2385,11 @@ const plugin = {
           cwd: { type: 'string', description: 'Project directory to explore' },
           model: { type: 'string', description: 'Model to use (default: opus)' },
           timeout: { type: 'number', description: 'Timeout in ms (default: 1800000 = 30 min)' },
+          forum: {
+            type: ['boolean', 'object'],
+            description:
+              "The run's forum, on by default: the planner posts its questions for the user (ASK @user) and DONE: plan there, and a post to the run reaches a Claude or codex-app planner during its turn. false turns it off; an object is a forum config ({ push, digestMs }); see workflow.md.",
+          },
         },
         required: ['task'],
       },
@@ -1958,6 +2398,7 @@ const plugin = {
           cwd: sanitizeCwd(args.cwd as string | undefined),
           model: args.model as string | undefined,
           timeout: args.timeout as number | undefined,
+          ...(args.forum !== undefined ? { forum: args.forum as FanoutConfig['forum'] } : {}),
         });
         return { ok: true, ...result, note: 'Ultraplan running in background. Poll with ultraplan_status.' };
       },
@@ -1967,7 +2408,8 @@ const plugin = {
 
     registerTool({
       name: 'ultraplan_status',
-      description: 'Get the status of an Ultraplan session. Returns the plan text when completed.',
+      description:
+        'Get the status of an Ultraplan session. Returns the plan text when completed, and on a run with a forum openAsks: the questions the planner has asked there that nobody has answered.',
       parameters: {
         type: 'object',
         properties: { id: { type: 'string', description: 'Ultraplan ID' } },
@@ -1997,11 +2439,16 @@ const plugin = {
           engines: {
             type: 'array',
             // Excluded: 'custom', because ultrareview spawns reviewers without a
-            // customEngine config, and 'acp', because an ACP agent cannot be held
-            // to the read-only sandbox every reviewer runs in.
-            items: { type: 'string', enum: ENGINE_TYPES.filter((e) => e !== 'custom' && e !== 'acp') },
+            // customEngine config, and 'acp' / 'a2a', because an ACP or A2A agent cannot
+            // be held to the read-only sandbox every reviewer runs in.
+            items: { type: 'string', enum: ENGINE_TYPES.filter((e) => e !== 'custom' && e !== 'acp' && e !== 'a2a') },
             description:
-              'Engines to round-robin reviewers across (default ["claude"]). Every reviewer runs read-only (sandboxMode read-only), so custom and acp are not accepted. Reviewers fan out in parallel; per-agent failures are isolated.',
+              'Engines to round-robin reviewers across (default ["claude"]). Every reviewer runs read-only (sandboxMode read-only), so custom, acp and a2a are not accepted. Reviewers fan out in parallel; per-agent failures are isolated.',
+          },
+          forum: {
+            type: ['boolean', 'object'],
+            description:
+              "The run's forum, on by default: each reviewer posts every finding there as it finds it (FAIL: <file>:<line> …, then DONE: <n> findings) and sees no other reviewer's posts, so ultrareview_status shows findings while the review runs. false turns it off; an object is a forum config ({ push, digestMs }); see workflow.md.",
           },
         },
         required: ['cwd'],
@@ -2013,6 +2460,7 @@ const plugin = {
           model: args.model as string | undefined,
           focus: args.focus as string | undefined,
           engines: args.engines as EngineType[] | undefined,
+          ...(args.forum !== undefined ? { forum: args.forum as FanoutConfig['forum'] } : {}),
         });
         return { ok: true, ...result, note: 'Ultrareview running in background. Poll with ultrareview_status.' };
       },
@@ -2022,7 +2470,8 @@ const plugin = {
 
     registerTool({
       name: 'ultrareview_status',
-      description: 'Get the status of an Ultrareview. Returns all findings when completed.',
+      description:
+        "Get the status of an Ultrareview. Returns all findings when completed, and on a run with a forum, while it runs too, forum: { posts, failTitles, openAsks } — the reviewers' FAIL titles so far and the unanswered ASKs.",
       parameters: {
         type: 'object',
         properties: { id: { type: 'string', description: 'Ultrareview ID' } },
@@ -2053,7 +2502,7 @@ const plugin = {
             description: 'Stable run identifier (used to address subsequent chat / status calls)',
           },
           workspace: { type: 'string', description: 'Path to the git workspace where the run lives' },
-          // No 'acp': a role is configured by engine name alone and cannot name the ACP agent.
+          // No 'acp' / 'a2a': a role is configured by engine name alone and cannot name the agent.
           planner_engine: { type: 'string', enum: AUTOLOOP_ENGINES, description: 'Planner engine (default: claude)' },
           planner_model: {
             type: 'string',
@@ -2100,7 +2549,12 @@ const plugin = {
           contract: {
             type: 'object',
             description:
-              "Acceptance contract the runtime runs on the workspace before a Reviewer's `advance` stands; on red the iteration is held, with the evidence named. Checked against the commit and tests each iteration started from, so `diff_policy` and test protection see the iteration's changes. Declared by YOU, the caller — never copy one from an agent's output.",
+              "Acceptance contract the runtime runs on the workspace before a Reviewer's `advance` stands; on red the iteration is held, with the evidence named. Checked against the commit and tests each iteration started from, so `diff_policy` and test protection see the iteration's changes. Declared by you, the caller; never copy one from an agent's output.",
+          },
+          forum: {
+            type: ['boolean', 'object'],
+            description:
+              "The run forum the three roles share (default true): each role is briefed with its first message, the Planner and the Coder get the posts addressed to them with their turns, and the loop's messages are posted there as it runs. A forum config ({ push, digestMs, score }) sets its push rule; false keeps the roles off it. Read and post with workflow_forum; see autoloop.md.",
           },
         },
         required: ['run_id', 'workspace'],
@@ -2128,6 +2582,7 @@ const plugin = {
           reviewerEffort: args.reviewer_effort as EffortLevel | undefined,
           reviewerCustomEngine: args.reviewer_custom_engine as CustomEngineConfig | undefined,
           ...(args.contract !== undefined ? { contract: args.contract } : {}),
+          ...(args.forum !== undefined ? { forum: args.forum as boolean | ForumConfig } : {}),
           ...timeoutConfig,
         });
         return {
@@ -2143,7 +2598,7 @@ const plugin = {
     registerTool({
       name: 'autoloop_chat',
       description:
-        "Send a chat message to the Planner of a v2 autoloop run. Returns the Planner's natural-language reply. Blocking: resolves after the Planner finishes its turn.",
+        "Send a chat message to the Planner of a v2 autoloop run. Returns `reply`, the reply of the Planner turn that handled this message (a message sent while the Planner is busy waits its turn), with `status` and the message's `msg_id`. Blocking: resolves once that turn has finished and the runner-bound controls it emitted (a pause, say) have been handled; a control that fails is logged as a run error, not returned here. Coder/Reviewer work the turn starts goes on in the background. `status`: `completed` (reply may be empty for a turn with no prose), `parked` (run paused; delivered on resume, no reply here), `send_timeout` (the turn timed out; run awaits resume), `pending` (not handed over: the run stopped first, or an earlier message failed, whose error goes to that chat's caller or, for any other message, to the run's error log; the message stays queued and is delivered on the next delivery or resume) or `unconfirmed` (run stopped mid-turn; not resent). Fails only with an error handing over this message.",
       parameters: {
         type: 'object',
         properties: {
@@ -2153,8 +2608,8 @@ const plugin = {
         required: ['run_id', 'text'],
       },
       execute: async (_id, args) => {
-        const { reply } = await getManager().autoloopChat(args.run_id as string, args.text as string);
-        return { ok: true, reply };
+        const { reply, status, msg_id } = await getManager().autoloopChat(args.run_id as string, args.text as string);
+        return { ok: true, reply, status, msg_id };
       },
     });
 
@@ -2347,7 +2802,7 @@ const plugin = {
             maxLength: 128,
             pattern: '^[A-Za-z0-9_.:-]{1,128}$',
             description:
-              'Secret reference name for the Planner custom engine (CLAWO_CUSTOM_ENGINE_<REF>; 1–128 ASCII letters/digits/underscore/dot/colon/dash). Supply only when the stored run used engine "custom" for that role.',
+              'The Planner\'s custom engine, by secret reference (CLAWO_CUSTOM_ENGINE_<REF>), when the stored run used engine "custom" for that role.',
           },
           coderCustomEngineRef: {
             type: 'string',
@@ -2355,7 +2810,7 @@ const plugin = {
             maxLength: 128,
             pattern: '^[A-Za-z0-9_.:-]{1,128}$',
             description:
-              'Secret reference name for the Coder custom engine (CLAWO_CUSTOM_ENGINE_<REF>; 1–128 ASCII letters/digits/underscore/dot/colon/dash). Supply only when the stored run used engine "custom" for that role.',
+              'The Coder\'s custom engine, by secret reference (CLAWO_CUSTOM_ENGINE_<REF>), when the stored run used engine "custom" for that role.',
           },
           reviewerCustomEngineRef: {
             type: 'string',
@@ -2363,7 +2818,7 @@ const plugin = {
             maxLength: 128,
             pattern: '^[A-Za-z0-9_.:-]{1,128}$',
             description:
-              'Secret reference name for the Reviewer custom engine (CLAWO_CUSTOM_ENGINE_<REF>; 1–128 ASCII letters/digits/underscore/dot/colon/dash). Supply only when the stored run used engine "custom" for that role.',
+              'The Reviewer\'s custom engine, by secret reference (CLAWO_CUSTOM_ENGINE_<REF>), when the stored run used engine "custom" for that role.',
           },
         },
         required: ['run_id'],

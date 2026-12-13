@@ -32,14 +32,26 @@ import {
   type StreamCallbacks,
   type TurnResult,
   type CostBreakdown,
+  type CompactOutcome,
   type CustomEngineConfig,
+  type EngineCommand,
   getModelPricing as _getModelPricingBase,
 } from './types.js';
-import { resolveAlias, estimateTokens, hasOwnPricing, hasPricingOverride } from './models.js';
+import {
+  resolveAlias,
+  estimateTokens,
+  hasOwnPricing,
+  hasPricingOverride,
+  knownContextWindow,
+  FALLBACK_MODEL,
+} from './models.js';
 import { buildSanitizer } from './sanitize.js';
 import { resolveCustomEngine } from './engine-presets.js';
+import { customPlanMode } from './workspace-lock.js';
+import { withPlanInstruction } from './capability-fallbacks.js';
 
 import {
+  CONTEXT_HIGH_RATIO,
   CONTEXT_HIGH_THRESHOLD,
   MAX_HISTORY_ITEMS,
   DEFAULT_HISTORY_LIMIT,
@@ -55,14 +67,48 @@ import {
 
 function getModelPricing(model: string | undefined, engineConfig: CustomEngineConfig) {
   // The engine's own rate is for a model the registry cannot price: an
-  // unregistered one, or none at all (the CLI runs its own default). A
-  // user-configured override still wins, including one on the default model a
-  // session with no model falls back to: an all-zero subscription rate must not
-  // be replaced by the engine's dearer one.
-  if (engineConfig.pricing && !hasOwnPricing(model) && !hasPricingOverride(model)) {
+  // unregistered one, or none at all (the CLI runs its own default). An override
+  // on the model the session names still wins: an all-zero subscription rate
+  // must not be replaced by the engine's dearer one. One on FALLBACK_MODEL does
+  // not, for a session that names no model: it prices that model, not whatever
+  // this CLI runs by default, which the engine's rate is for.
+  if (engineConfig.pricing && !hasOwnPricing(model) && !(model && hasPricingOverride(model))) {
     return engineConfig.pricing;
   }
-  return _getModelPricingBase(model, 'claude-sonnet-4-6');
+  return _getModelPricingBase(model, FALLBACK_MODEL);
+}
+
+/** A request's prompt in tokens: its input, cached reads and cache writes (0 without usage). */
+function promptTokens(usage: Record<string, unknown> | undefined): number {
+  if (!usage) return 0;
+  const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+  return num(usage.input_tokens) + num(usage.cache_read_input_tokens) + num(usage.cache_creation_input_tokens);
+}
+
+/** The config's `commands` as engine commands; throws on a config that cannot take them. */
+function customCommands(engineConfig: CustomEngineConfig): EngineCommand[] | undefined {
+  const { commandStyle, commands, name } = engineConfig;
+  if (commandStyle !== undefined && commandStyle !== 'text') {
+    throw new Error(`Custom engine '${name}': commandStyle must be 'text', not '${String(commandStyle)}'`);
+  }
+  if (commands === undefined) return undefined;
+  if (commandStyle !== 'text') {
+    throw new Error(`Custom engine '${name}': commands need commandStyle 'text', the way its messages take them`);
+  }
+  if (!Array.isArray(commands)) throw new Error(`Custom engine '${name}': commands must be a list`);
+  return commands.map((c) => {
+    const cmd = typeof c?.name === 'string' ? c.name.trim().replace(/^\//, '') : '';
+    if (!/^[\w][\w:.-]*$/.test(cmd)) {
+      throw new Error(`Custom engine '${name}': a command name must be one word, not '${String(c?.name)}'`);
+    }
+    return {
+      name: cmd,
+      ...(typeof c.description === 'string' && c.description ? { description: c.description } : {}),
+      source: 'custom' as const,
+      ...(typeof c.args === 'string' && c.args ? { args: c.args } : {}),
+      startsTurn: true,
+    };
+  });
 }
 
 function resolveBin(engineConfig: CustomEngineConfig): string {
@@ -86,6 +132,8 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   private _rl: readline.Interface | null = null;
   private _streamCallbacks: StreamCallbacks | null = null;
   private _contextHighFired = false;
+  /** Prompt of the turn in flight's latest request, from its `assistant` event (0 until one reports usage). */
+  private _turnRequestPromptTokens = 0;
   /** Set when `appendSystemPrompt` has no flag and must lead the first message. */
   private _instructionsPending = false;
 
@@ -104,6 +152,14 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   private _history: Array<{ time: string; type: string; event: unknown }> = [];
 
   public sessionId?: string;
+  /** Session id reported by the CLI (or passed via `resumeSessionId`); distinct from the synthetic one-shot id. */
+  private _cliSessionId?: string;
+  /** A one-shot send has carried the instructions the CLI has no flag for into the conversation it resumes. */
+  private _instructionsSent = false;
+  /** The prompt of the last request a one-shot turn reported (input, cache reads and writes): the context's size. */
+  private _lastPromptTokens = 0;
+  /** Cost the CLI reported itself, and the tokens it covers, which are then not priced again. */
+  private _reported = { costUsd: 0, tokensIn: 0, tokensOut: 0, cachedTokens: 0 };
   private _stats = {
     turns: 0,
     turnsSucceeded: 0,
@@ -117,6 +173,14 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     /** True when this turn's token counts came from estimateTokens(). */
     tokensEstimated: false,
   };
+
+  /** The commands the engine's config lists; set only when it lists some. */
+  listCommands?: () => Promise<EngineCommand[]>;
+
+  /** `text` when the engine's config says a `/name args` message runs a command. */
+  get commandStyle(): 'text' | undefined {
+    return this.engineConfig.commandStyle === 'text' ? 'text' : undefined;
+  }
 
   constructor(config: SessionConfig) {
     super();
@@ -136,6 +200,17 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       ...config,
       permissionMode: config.permissionMode || 'acceptEdits',
     };
+    if (config.resumeSessionId) this._cliSessionId = config.resumeSessionId;
+    if (this.engineConfig.persistent) {
+      this.compactDetailed = async (summary) => {
+        const r = (await this.compact(summary)) as TurnResult;
+        const e = r.event as Record<string, unknown>;
+        const failed = !!(e?.is_error || e?.stop_reason === 'error' || e?.stop_reason === 'process_exit');
+        return { ok: !failed, trigger: 'manual', ...(failed && r.text ? { note: r.text } : {}) };
+      };
+    }
+    const commands = customCommands(this.engineConfig);
+    if (commands) this.listCommands = async () => commands;
   }
 
   get pid(): number | undefined {
@@ -152,6 +227,29 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     // A timed-out one-shot turn has returned, but its process may still be running.
     return this._isBusy || this.oneShotProcs.stopping;
   }
+  /** The engine's executable, as `binEnv` / `bin` name it. */
+  get engineBinary(): string {
+    return this.engineBin;
+  }
+  /**
+   * clawo's side question runs on a read-only session of the engine, which a config
+   * with no read-only mapping (`args.permissionMode` and `permissionModes.plan`)
+   * refuses. Read once started: the capability listing's probe has no config of the user's.
+   */
+  get asideUnavailable(): string | undefined {
+    if (!this._isReady) return undefined;
+    if (this.engineConfig.args.permissionMode && customPlanMode(this.engineConfig)) return undefined;
+    return (
+      `session_aside is not supported on custom engine '${this.engineConfig.name}': a side question runs on a ` +
+      `read-only session of the engine, and its config maps no read-only mode (args.permissionMode and permissionModes.plan)`
+    );
+  }
+
+  /**
+   * Persistent mode: `/compact` as a message, waited for; the engine reports no
+   * token counts. One-shot mode keeps no conversation, so it has none.
+   */
+  compactDetailed?: (summary?: string) => Promise<CompactOutcome>;
 
   /**
    * 'error' reaches listeners only. With none attached — between turns nothing
@@ -229,13 +327,12 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     }
 
     // Skip permissions
-    if (this.options.dangerouslySkipPermissions && a.skipPermissions) {
-      args.push(a.skipPermissions);
-    }
+    this._appendSkipPermissionsArg(args);
 
     // Effort
-    if (this.options.effort && this.options.effort !== 'auto' && a.effort) {
-      args.push(a.effort, this.options.effort);
+    const effort = a.effort ? this._effortValue() : undefined;
+    if (effort) {
+      args.push(a.effort!, effort);
     }
 
     // Extra static args
@@ -253,7 +350,6 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       cwd: this.options.cwd,
       env: spawnEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
-      detached: true,
     });
     this.proc.unref();
 
@@ -394,7 +490,9 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
     const requestId = ++this.currentRequestId;
 
-    let finalMessage = typeof message === 'string' ? message : message;
+    // No plan mode: SessionManager asks for a plan in the message itself (no `planPerSend`), and a
+    // direct caller's `plan` gets the same instruction, once.
+    let finalMessage = typeof message === 'string' && options.plan ? withPlanInstruction(message) : message;
     if (this._instructionsPending) {
       this._instructionsPending = false;
       finalMessage =
@@ -402,15 +500,8 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
           ? this._withAppendedInstructions(finalMessage)
           : [{ type: 'text', text: this.options.appendSystemPrompt!.trim() }, ...finalMessage];
     }
-    if (typeof finalMessage === 'string') {
-      if (options.effort === 'high' || options.effort === 'max') {
-        finalMessage = `ultrathink\n\n${finalMessage}`;
-      }
-      if (options.plan) {
-        // Custom engines don't support Claude Code's /plan slash command.
-        // Use an instruction-based planning prefix instead.
-        finalMessage = `[Planning Mode] Analyze the request and create a detailed plan only. Do not write code or make changes yet.\n\n${finalMessage}`;
-      }
+    if (typeof finalMessage === 'string' && (options.effort === 'high' || options.effort === 'max')) {
+      finalMessage = `ultrathink\n\n${finalMessage}`;
     }
 
     const payload = {
@@ -478,22 +569,29 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     const a = this.engineConfig.args;
     const args: string[] = [];
 
-    // Print mode + message. Nothing carries over between sends, so instructions
-    // the CLI has no flag for lead every message.
-    const prompt = a.appendSystemPrompt ? message : this._withAppendedInstructions(message);
+    // Resume across sends when the CLI reported a real session id (or caller passed resumeSessionId).
+    const resumeId = this._cliSessionId;
+    const resuming = !!(resumeId && a.resume);
+
+    // Print mode + message. Without resume, nothing carries over between sends,
+    // so instructions the CLI has no flag for lead every message; a resumed
+    // conversation has them once this session's first send carried them.
+    const carry = !a.appendSystemPrompt && !(resuming && this._instructionsSent);
+    const prompt = carry ? this._withAppendedInstructions(message) : message;
     if (a.print) args.push(a.print);
     args.push(prompt);
 
     // Output format
     if (a.outputFormat && a.outputFormatValue) args.push(a.outputFormat, a.outputFormatValue);
 
+    // Resume
+    if (resuming) args.push(a.resume!, resumeId!);
+
     // Permission mode
     this._appendPermissionArgs(args);
 
     // Skip permissions
-    if (this.options.dangerouslySkipPermissions && a.skipPermissions) {
-      args.push(a.skipPermissions);
-    }
+    this._appendSkipPermissionsArg(args);
 
     // Model
     if (this.options.model && a.model) args.push(a.model, this.options.model);
@@ -512,8 +610,9 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     }
 
     // Effort
-    if (this.options.effort && this.options.effort !== 'auto' && a.effort) {
-      args.push(a.effort, this.options.effort);
+    const effort = a.effort ? this._effortValue() : undefined;
+    if (effort) {
+      args.push(a.effort!, effort);
     }
 
     // Workspace
@@ -524,7 +623,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     // Extra static args
     if (a.extra?.length) args.push(...a.extra);
 
-    const timeout = options.timeout || 300_000;
+    const timeout = options.timeout || TURN_TIMEOUT_MS;
     const spawnEnv: NodeJS.ProcessEnv = {
       ...process.env,
       ...this.engineConfig.env,
@@ -540,7 +639,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         launcher: this.options.launcher,
         cwd: this.options.cwd,
         env: spawnEnv,
-        stdio: ['pipe', 'pipe', 'pipe'],
+        stdio: ['ignore', 'pipe', 'pipe'],
       });
       this.currentProc = proc;
       this.oneShotProcs.track(proc);
@@ -597,7 +696,9 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         const ok = code === 0;
         this._stats.turns++;
         if (ok) this._stats.turnsSucceeded++;
+        if (ok && carry) this._instructionsSent = true;
         this._stats.lastActivity = now;
+        if (ok) this._checkContextHigh(this._lastPromptTokens);
 
         if (!gotUsageFromEvents && resultText.value.length > 0) {
           this._stats.tokensIn += estimateTokens(prompt);
@@ -691,8 +792,14 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         this.emit(SESSION_EVENT.USER_ECHO, event);
         break;
 
-      case 'assistant':
+      case 'assistant': {
         this.emit(SESSION_EVENT.ASSISTANT, event);
+        // Each request's own usage: its prompt is the context's size. A subagent's
+        // request (`parent_tool_use_id`) measures the subagent's context, not this one.
+        const prompt = promptTokens(event.message?.usage);
+        if (prompt > 0 && !(event as Record<string, unknown>).parent_tool_use_id) {
+          this._turnRequestPromptTokens = prompt;
+        }
         if (event.message?.content && Array.isArray(event.message.content)) {
           for (const block of event.message.content) {
             if (block.type === 'tool_use') {
@@ -713,6 +820,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
           }
         }
         break;
+      }
 
       case 'tool_use':
         this._stats.toolCalls++;
@@ -758,10 +866,14 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         this.emit(SESSION_EVENT.RESULT, event);
         this.emit(SESSION_EVENT.TURN_COMPLETE, event);
 
-        const totalTokens = this._stats.tokensIn + this._stats.tokensOut;
-        if (totalTokens > CONTEXT_HIGH_THRESHOLD && !this._contextHighFired) {
-          this._contextHighFired = true;
-        }
+        // The context is the prompt of the turn's last request, as on the claude
+        // engine; the result's own prompt figures stand in when no request reported
+        // usage. Not the session's summed tokens, which count the replayed history
+        // once per turn. It fires at CONTEXT_HIGH_RATIO of the window when it is
+        // known: the config's, else the registry's for the model.
+        const contextTokens = this._turnRequestPromptTokens || promptTokens(usage);
+        this._turnRequestPromptTokens = 0;
+        this._checkContextHigh(contextTokens);
         break;
       }
 
@@ -782,7 +894,17 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
 
     switch (type) {
       case 'system':
-        if (event.session_id) this.sessionId = String(event.session_id);
+        if (event.session_id) {
+          this.sessionId = String(event.session_id);
+          this._cliSessionId = this.sessionId;
+        }
+        break;
+
+      case 'session':
+        if (event.id) {
+          this.sessionId = String(event.id);
+          this._cliSessionId = this.sessionId;
+        }
         break;
 
       case 'user':
@@ -824,7 +946,57 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         break;
       }
 
+      case 'message_end': {
+        const msg = event.message as Record<string, unknown> | undefined;
+        if (!msg || msg.role !== 'assistant') break;
+        const contentArr = msg.content as Array<{ type: string; text?: string }> | undefined;
+        if (Array.isArray(contentArr)) {
+          for (const block of contentArr) {
+            if (block.type === 'text' && block.text) {
+              resultText.value += block.text;
+              try {
+                options.callbacks?.onText?.(block.text);
+              } catch {
+                /* ignore */
+              }
+              this.emit(SESSION_EVENT.TEXT, block.text);
+            }
+          }
+        }
+        // pi-coding-agent's usage: `input` is the uncached part of the prompt, beside
+        // `cacheRead` and `cacheWrite`; `tokensIn` counts the whole prompt, as on the
+        // other engines, with the cached reads in `cachedTokens`. A cost the CLI
+        // priced itself (`cost.total`, 0 for a model its catalog has no price for)
+        // is taken as reported.
+        const usage = msg.usage as (Record<string, number> & { cost?: { total?: number } }) | undefined;
+        if (usage) {
+          const cached = usage.cacheRead || 0;
+          const input = (usage.input || 0) + cached + (usage.cacheWrite || 0);
+          const output = usage.output || 0;
+          if (input || output) {
+            this._stats.tokensIn += input;
+            this._stats.tokensOut += output;
+            this._stats.cachedTokens += cached;
+            this._lastPromptTokens = input;
+            const reported = usage.cost?.total;
+            if (typeof reported === 'number' && Number.isFinite(reported) && reported > 0) {
+              this._reported.costUsd += reported;
+              this._reported.tokensIn += input;
+              this._reported.tokensOut += output;
+              this._reported.cachedTokens += cached;
+            }
+            this._updateCost();
+            markUsageReceived();
+          }
+        }
+        if (msg.stopReason === 'error' && msg.errorMessage) {
+          this.emit(SESSION_EVENT.LOG, `[${this.engineConfig.name}-error] ${String(msg.errorMessage)}`);
+        }
+        break;
+      }
+
       case 'tool_use':
+      case 'tool_execution_start':
         this._stats.toolCalls++;
         try {
           options.callbacks?.onToolUse?.(event);
@@ -835,12 +1007,13 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         break;
 
       case 'tool_result':
+      case 'tool_execution_end':
         try {
           options.callbacks?.onToolResult?.(event);
         } catch {
           /* ignore */
         }
-        if (event.is_error) this._stats.toolErrors++;
+        if (event.is_error || event.isError) this._stats.toolErrors++;
         this.emit(SESSION_EVENT.TOOL_RESULT, event);
         break;
 
@@ -849,13 +1022,73 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
         if (usage) {
           this._stats.tokensIn += usage.input_tokens || usage.inputTokens || usage.prompt_tokens || 0;
           this._stats.tokensOut += usage.output_tokens || usage.outputTokens || usage.completion_tokens || 0;
-          const cached = (usage.cache_read_input_tokens as number) || (usage.cached_tokens as number) || 0;
+          const cached =
+            (usage.cache_read_input_tokens as number) ||
+            (usage.cached_tokens as number) ||
+            (usage.cacheReadTokens as number) ||
+            0;
           if (cached) this._stats.cachedTokens += cached;
           this._updateCost();
           markUsageReceived();
         }
         const resultStr = event.result as string | undefined;
         if (resultStr && !resultText.value) resultText.value = resultStr;
+        // ZCode's result line: its answer in `response`, the session in `sessionId`.
+        if (typeof event.response === 'string' && !resultText.value) resultText.value = event.response;
+        if (typeof event.sessionId === 'string' && event.sessionId) {
+          this.sessionId = event.sessionId;
+          this._cliSessionId = event.sessionId;
+        }
+        break;
+      }
+
+      // ZCode's `--output-format stream-json` (CLI 0.18.4): `{ type, payload, sessionId }` per line.
+      case 'model.streaming': {
+        const payload = event.payload as { kind?: string; delta?: string } | undefined;
+        if (payload?.kind === 'text_delta' && payload.delta) {
+          try {
+            options.callbacks?.onText?.(payload.delta);
+          } catch {
+            /* ignore */
+          }
+          this.emit(SESSION_EVENT.TEXT, payload.delta);
+        }
+        break;
+      }
+
+      case 'session.updated': {
+        // Each model request's usage, as it ends: its prompt (cached reads and writes included) is the context.
+        const usage = (event.payload as { usage?: Record<string, number> } | undefined)?.usage;
+        if (usage && typeof usage.inputTokens === 'number' && usage.inputTokens > 0) {
+          this._lastPromptTokens = usage.inputTokens;
+        }
+        break;
+      }
+
+      case 'tool.updated': {
+        const payload = event.payload as
+          | { toolName?: string; input?: unknown; kind?: string; result?: { success?: boolean } }
+          | undefined;
+        if (!payload) break;
+        // One call goes `scheduled` (with its input), `started`, `result`; a `batch` sums a parallel group.
+        if (payload.kind === 'scheduled' && payload.toolName) {
+          this._stats.toolCalls++;
+          const toolEvent = { tool: { name: payload.toolName, input: payload.input } };
+          try {
+            options.callbacks?.onToolUse?.(toolEvent);
+          } catch {
+            /* ignore */
+          }
+          this.emit(SESSION_EVENT.TOOL_USE, toolEvent);
+        } else if (payload.kind === 'result' && payload.result) {
+          if (payload.result.success === false) this._stats.toolErrors++;
+          try {
+            options.callbacks?.onToolResult?.(event);
+          } catch {
+            /* ignore */
+          }
+          this.emit(SESSION_EVENT.TOOL_RESULT, event);
+        }
         break;
       }
 
@@ -974,7 +1207,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       lastActivity: this._stats.lastActivity,
       contextPercent: this.engineConfig.persistent
         ? Math.min(100, Math.round(((this._stats.tokensIn + this._stats.tokensOut) / ctxWindow) * 100))
-        : 0,
+        : Math.min(100, Math.round((this._lastPromptTokens / ctxWindow) * 100)),
       retries: 0,
       tokensEstimated: this._stats.tokensEstimated,
       sessionId: this.sessionId,
@@ -991,6 +1224,7 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
       const event: StreamEvent = {
         type: 'result',
         result: `${this.engineConfig.name} engine does not support compaction (one-shot mode)`,
+        compacted: false,
       };
       return { text: event.result as string, event };
     }
@@ -1107,24 +1341,37 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
     return instructions ? `${instructions}\n\n---\n\n${message}` : message;
   }
 
+  /** Whether the session is held to reading: then its CLI runs the config's `plan` value. */
+  private get _readOnly(): boolean {
+    return this.options.sandboxMode === 'read-only';
+  }
+
+  /** The skip-permissions flag, which a read-only session never gets. */
+  private _appendSkipPermissionsArg(args: string[]): void {
+    const flag = this.engineConfig.args.skipPermissions;
+    if (this.options.dangerouslySkipPermissions && flag && !this._readOnly) args.push(flag);
+  }
+
   private _appendPermissionArgs(args: string[]): void {
     const a = this.engineConfig.args;
     const mode = this.options.permissionMode;
 
     // A custom engine is an arbitrary CLI: we have no way to derive its
-    // read-only flag. If the caller asked for a read-only sandbox and the
-    // config doesn't say how to express that, refuse to start rather than
-    // spawn a write-enabled process while the caller believes it is sandboxed.
-    // Silently ignoring the request is the one outcome we must never pick.
-    if (this.options.sandboxMode === 'read-only') {
-      const mapped = mode ? this.engineConfig.permissionModes?.[mode] : undefined;
-      if (!a.permissionMode || !mapped) {
+    // read-only flag. A read-only session runs the config's `plan` value,
+    // whatever permission mode it was given (that mode, acceptEdits by
+    // default, may map to a writing one). A config with no `plan` value
+    // refuses the session rather than spawn a process that can write.
+    if (this._readOnly) {
+      const plan = customPlanMode(this.engineConfig);
+      if (!a.permissionMode || !plan) {
         throw new Error(
           `Custom engine '${this.engineConfig.name}' cannot honor sandboxMode 'read-only': ` +
-            `set args.permissionMode and a permissionModes['${mode ?? 'manual'}'] entry that maps to the CLI's ` +
-            `read-only/plan flag, or start the session without sandboxMode.`,
+            `set args.permissionMode and permissionModes.plan to the CLI's read-only/plan value, ` +
+            `or start the session without sandboxMode.`,
         );
       }
+      args.push(a.permissionMode, plan);
+      return;
     }
 
     if (!mode || !a.permissionMode) return;
@@ -1137,10 +1384,38 @@ export class PersistentCustomSession extends EventEmitter implements ISession {
   private _updateCost(): void {
     const pricing = getModelPricing(this.options.model, this.engineConfig);
     const cachedPrice = pricing.cached ?? 0;
-    const nonCachedIn = Math.max(0, this._stats.tokensIn - this._stats.cachedTokens);
+    // What the CLI priced itself counts as reported; the rest is priced here.
+    const cachedTokens = Math.max(0, this._stats.cachedTokens - this._reported.cachedTokens);
+    const tokensIn = Math.max(0, this._stats.tokensIn - this._reported.tokensIn);
+    const tokensOut = Math.max(0, this._stats.tokensOut - this._reported.tokensOut);
+    const nonCachedIn = Math.max(0, tokensIn - cachedTokens);
     this._stats.costUsd =
+      this._reported.costUsd +
       (nonCachedIn / 1_000_000) * pricing.input +
-      (this._stats.cachedTokens / 1_000_000) * cachedPrice +
-      (this._stats.tokensOut / 1_000_000) * pricing.output;
+      (cachedTokens / 1_000_000) * cachedPrice +
+      (tokensOut / 1_000_000) * pricing.output;
+  }
+
+  /**
+   * The CLI's value for the session's effort: the config's `effortValues` entry
+   * when it maps levels (a level it leaves out is not passed), else the level as
+   * named; none for `auto`.
+   */
+  private _effortValue(): string | undefined {
+    const level = this.options.effort;
+    if (!level || level === 'auto') return undefined;
+    const values = this.engineConfig.effortValues;
+    return values ? values[level] || undefined : level;
+  }
+
+  /** onContextHigh, once per session, when a turn's prompt passes CONTEXT_HIGH_RATIO of the known window. */
+  private _checkContextHigh(contextTokens: number): void {
+    const window =
+      this.engineConfig.contextWindow ?? (this.options.model ? knownContextWindow(this.options.model) : undefined);
+    const threshold = window ? Math.round(window * CONTEXT_HIGH_RATIO) : CONTEXT_HIGH_THRESHOLD;
+    if (contextTokens > threshold && !this._contextHighFired) {
+      this._contextHighFired = true;
+      this.emit('hook:onContextHigh', { tokensUsed: contextTokens, threshold });
+    }
   }
 }

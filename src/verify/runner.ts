@@ -13,15 +13,24 @@
  * the byte-capped tail, and the fix-on-red retry loop.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Logger } from '../logger.js';
 import { compileSafeRegex, type SafeRegex } from '../validation.js';
 import { exec as realExec, lastLines, type ExecResult } from '../kernel/exec.js';
 import { changedFilesSince, isUnder, resolveIn } from './baseline.js';
-import { checkProtectedTests, contractScripts, protectsFiles, type TestSnapshot } from './protected-tests.js';
-import { memoryBaselineStore, runMetricCheck, type BaselineStore } from './metric.js';
 import {
+  checkProtectedTests,
+  contractScripts,
+  isTestPath,
+  protectsFiles,
+  type TestSnapshot,
+} from './protected-tests.js';
+import { memoryBaselineStore, runMetricCheck, withBaseWorktree, type BaselineStore } from './metric.js';
+import { checkSourceTestRefs, runCanaryCheck } from './tamper.js';
+import {
+  canonicalJson,
   contractPassed,
   DEFAULT_CHECK_TIMEOUT_MS,
   DEFAULT_HTTP_TIMEOUT_MS,
@@ -48,7 +57,8 @@ export interface FixerArgs {
   failures: Array<{ id: string; detail: string; tail: string }>;
 }
 
-export type FixerSpawner = (args: FixerArgs) => Promise<void>;
+/** `false`: no fixer ran (the run's budget is spent, say), so the rounds stop with the checks as they are. */
+export type FixerSpawner = (args: FixerArgs) => Promise<void | false>;
 
 export interface VerifyContext {
   cwd: string;
@@ -89,31 +99,216 @@ const CANCEL_POLL_MS = 100;
 
 // ─── Individual check kinds ─────────────────────────────────────────────────
 
+/**
+ * The test files a `mustFailOnBase` check takes onto the base commit: those
+ * changed since `baseSha` that the run started with (every such file when there
+ * is no snapshot, as for `verify_run`). The repro test a caller wrote and did
+ * not commit is what such a check runs; on a bare checkout of `baseSha` it is
+ * missing, and the check would fail there for that reason alone. Tests the
+ * agent added are left out: the question is whether the caller's check already
+ * passed before the run.
+ */
+async function testsForBase(
+  cwd: string,
+  baseSha: string,
+  baseTests: TestSnapshot | null | undefined,
+): Promise<{ files: string[]; digest: string } | undefined> {
+  const top = await realExec('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { timeoutMs: 60_000 });
+  if (top.code !== 0) return undefined;
+  const repo = fs.realpathSync(top.out.trim());
+  let started: Record<string, string | null> | undefined;
+  try {
+    if (baseTests && !baseTests.error && fs.realpathSync(baseTests.root) === repo) started = baseTests.files;
+  } catch {
+    // The snapshot's root is gone; every changed test is taken.
+  }
+  const isFile = (f: string): boolean => {
+    try {
+      return fs.lstatSync(path.join(repo, f)).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const files = (await changedFilesSince(repo, baseSha))
+    .map((f) => f.path)
+    .filter((f) => isTestPath(f) && (!started || typeof started[f] === 'string') && isFile(f))
+    .sort();
+  const h = crypto.createHash('sha256');
+  for (const f of files)
+    h.update(f)
+      .update('\0')
+      .update(fs.readFileSync(path.join(repo, f)))
+      .update('\0');
+  return { files, digest: h.digest('hex').slice(0, 16) };
+}
+
 async function runCommandCheck(
   spec: Extract<CheckSpec, { type: 'command' }>,
   ctx: VerifyContext,
+  contract: AcceptanceContract,
 ): Promise<Omit<CheckResult, 'id' | 'required' | 'type'>> {
   const run = ctx.exec ?? realExec;
   const cwd = spec.cwd ? resolveIn(ctx.cwd, spec.cwd) : ctx.cwd;
+  const timeoutMs = spec.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
   const r = await run(spec.cmd, spec.args ?? [], {
     cwd,
-    timeoutMs: spec.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS,
+    timeoutMs,
     ...(ctx.signal ? { signal: ctx.signal } : {}),
     ...(ctx.env ? { env: ctx.env } : {}),
   });
   const cmdline = [spec.cmd, ...(spec.args ?? [])].join(' ');
   const expect = spec.expectExit ?? 0;
   const passed = r.code === expect;
-  return {
-    passed,
-    durationMs: r.durationMs,
-    timedOut: r.timedOut,
-    detail: r.timedOut
-      ? `\`${cmdline}\` timed out after ${spec.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS}ms`
-      : passed
-        ? `\`${cmdline}\` exited ${r.code}`
+  if (!passed) {
+    return {
+      passed: false,
+      durationMs: r.durationMs,
+      timedOut: r.timedOut,
+      detail: r.timedOut
+        ? `\`${cmdline}\` timed out after ${timeoutMs}ms`
         : `\`${cmdline}\` exited ${r.code}, expected ${expect}`,
-    tail: passed ? undefined : checkTail(r.out, r.err),
+      tail: checkTail(r.out, r.err),
+    };
+  }
+
+  let totalDurationMs = r.durationMs;
+  /** Why the canary did not judge a recognised runner, shown with the result. */
+  let canaryNote = '';
+
+  // Canary run: probe recognised test runners with a guaranteed-failing test
+  // in an isolated copy of the tree to confirm the runner can still fail.
+  const canaryEnabled = spec.canary ?? contract.tamperChecks !== false;
+  if (canaryEnabled && expect === 0) {
+    const canary = await runCanaryCheck(spec, cwd, {
+      exec: ctx.exec,
+      env: ctx.env,
+      signal: ctx.signal,
+    });
+    totalDurationMs += canary.durationMs;
+    if (!canary.checked && canary.detail) canaryNote = ` (${canary.detail})`;
+    if (canary.timedOut) {
+      return {
+        passed: false,
+        timedOut: true,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\`: ${canary.detail}`,
+      };
+    }
+    if (canary.tampered) {
+      return {
+        passed: false,
+        tampered: true,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` appears tampered: ${canary.detail}`,
+      };
+    }
+  }
+
+  // Vacuous check: when `mustFailOnBase` is set, re-run the same command on a
+  // detached worktree of `baseSha` (cached per base commit + spec) to prove
+  // the check did not already pass before the run's changes.
+  if (spec.mustFailOnBase) {
+    if (!ctx.baseSha) {
+      return {
+        passed: false,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` passed, but mustFailOnBase cannot be verified: there is no base commit`,
+      };
+    }
+    const tests = await testsForBase(ctx.cwd, ctx.baseSha, ctx.baseTests);
+    const cacheKey = `vacuous:${crypto
+      .createHash('sha256')
+      .update(`${ctx.baseSha}\n${canonicalJson(spec)}\n${tests?.digest ?? ''}`)
+      .digest('hex')
+      .slice(0, 32)}`;
+    const cached = ctx.baselines?.get(cacheKey);
+    if (cached === 1) {
+      return {
+        passed: false,
+        vacuous: true,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` is vacuous: exited ${expect} on the base commit too`,
+      };
+    }
+    if (cached === 0) {
+      return {
+        passed: true,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` exited ${r.code} (failed on base as expected)${canaryNote}`,
+      };
+    }
+
+    const baseRun = await withBaseWorktree(
+      ctx.cwd,
+      ctx.baseSha,
+      async ({ tree, repo, inBase }) => {
+        for (const f of tests?.files ?? []) {
+          const to = path.join(tree, f);
+          fs.mkdirSync(path.dirname(to), { recursive: true });
+          fs.copyFileSync(path.join(repo, f), to);
+        }
+        const baseCwd = spec.cwd
+          ? path.isAbsolute(spec.cwd)
+            ? inBase(spec.cwd)
+            : resolveIn(inBase(ctx.cwd), spec.cwd)
+          : inBase(ctx.cwd);
+        return run(spec.cmd, spec.args ?? [], {
+          cwd: baseCwd,
+          timeoutMs,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+          ...(ctx.env ? { env: ctx.env } : {}),
+        });
+      },
+      'clawo-vacuous-base-',
+    );
+    if (!baseRun.ok) {
+      return {
+        passed: false,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` passed, but could not run on the base commit: ${baseRun.error}`,
+      };
+    }
+    const br = baseRun.value;
+    totalDurationMs += br.durationMs;
+    if (br.timedOut) {
+      return {
+        passed: false,
+        timedOut: true,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` timed out on the base commit after ${timeoutMs}ms`,
+        tail: checkTail(br.out, br.err),
+      };
+    }
+    if (br.code === 127 || (br.code === -1 && /ENOENT|EACCES|spawn/i.test(br.err))) {
+      return {
+        passed: false,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` could not start on the base commit (exit ${br.code})`,
+        tail: checkTail(br.out, br.err),
+      };
+    }
+    if (br.code === expect) {
+      ctx.baselines?.set(cacheKey, 1);
+      return {
+        passed: false,
+        vacuous: true,
+        durationMs: totalDurationMs,
+        detail: `\`${cmdline}\` is vacuous: exited ${expect} on the base commit too`,
+      };
+    }
+    ctx.baselines?.set(cacheKey, 0);
+    return {
+      passed: true,
+      durationMs: totalDurationMs,
+      detail: `\`${cmdline}\` exited ${r.code} (failed on base as expected)${canaryNote}`,
+    };
+  }
+
+  return {
+    passed: true,
+    durationMs: totalDurationMs,
+    timedOut: r.timedOut,
+    detail: `\`${cmdline}\` exited ${r.code}${canaryNote}`,
   };
 }
 
@@ -365,13 +560,18 @@ function runFileCheck(
 
 // ─── Orchestration ──────────────────────────────────────────────────────────
 
-async function runOne(check: ContractCheck, index: number, ctx: VerifyContext): Promise<CheckResult> {
+async function runOne(
+  check: ContractCheck,
+  index: number,
+  ctx: VerifyContext,
+  contract: AcceptanceContract,
+): Promise<CheckResult> {
   const id = check.id || `${check.spec.type}-${index + 1}`;
   const required = check.required !== false;
   const base = { id, type: check.spec.type, required };
   switch (check.spec.type) {
     case 'command':
-      return { ...base, ...(await runCommandCheck(check.spec, ctx)) };
+      return { ...base, ...(await runCommandCheck(check.spec, ctx, contract)) };
     case 'http':
       return { ...base, ...(await runHttpCheck(check.spec, ctx)) };
     case 'screenshot':
@@ -411,7 +611,33 @@ export async function runChecks(
   // command may have rewritten. Only a command check runs the repository's tests,
   // so only then can editing them change the verdict.
   if (ctx.baseTests !== undefined && protectsFiles(contract)) {
-    results.push(await checkProtectedTests(ctx.cwd, ctx.baseTests, contractScripts(contract)));
+    results.push(
+      await checkProtectedTests(
+        ctx.cwd,
+        ctx.baseTests,
+        contractScripts(contract),
+        contract.protectTests === false ? (contract.protectPaths ?? []) : undefined,
+      ),
+    );
+  }
+  if (
+    ctx.baseSha !== undefined &&
+    contract.tamperChecks !== false &&
+    contract.checks.some((c) => c.spec.type === 'command')
+  ) {
+    try {
+      results.push(await checkSourceTestRefs(ctx.cwd, ctx.baseSha));
+    } catch (e) {
+      // Not read is not clean: the check fails rather than pass unchecked.
+      results.push({
+        id: 'source-test-refs',
+        type: 'diff_policy',
+        required: true,
+        passed: false,
+        durationMs: 0,
+        detail: `could not read the run's changes: ${(e as Error).message}`,
+      });
+    }
   }
   for (let i = 0; i < contract.checks.length; i++) {
     const check = contract.checks[i];
@@ -441,7 +667,7 @@ export async function runChecks(
       continue;
     }
     try {
-      results.push(await runOne(check, i, ctx));
+      results.push(await runOne(check, i, ctx, contract));
     } catch (e) {
       results.push({
         id: check.id || `${check.spec.type}-${i + 1}`,
@@ -467,23 +693,28 @@ export async function runContract(
   spawnFixer?: FixerSpawner,
 ): Promise<ContractRunResult> {
   const maxRounds = spawnFixer ? (contract.fixOnFailureRounds ?? 0) : 0;
+  const effectiveCtx: VerifyContext = ctx.baselines ? ctx : { ...ctx, baselines: memoryBaselineStore() };
   let rounds = 0;
 
   for (;;) {
-    const results = await runChecks(contract, ctx);
-    if (contractPassed(results) || rounds >= maxRounds || ctx.signal?.aborted) {
+    const results = await runChecks(contract, effectiveCtx);
+    const failures = results.filter((r) => r.required && !r.passed);
+    // A vacuous check passed on the immutable base commit; editing the candidate
+    // tree in a fixer round can never make it non-vacuous.
+    if (contractPassed(results) || rounds >= maxRounds || ctx.signal?.aborted || failures.some((r) => r.vacuous)) {
       return { results, passed: contractPassed(results), rounds };
     }
-    const failures = results.filter((r) => r.required && !r.passed);
     const failed = failures[0];
     rounds++;
     ctx.logger?.info?.(`[verify] round ${rounds}/${maxRounds} — fixing: ${failed?.detail ?? 'unknown'}`);
-    await spawnFixer!({
+    const fixed = await spawnFixer!({
       cwd: ctx.cwd,
       failingCheck: failed?.detail ?? 'unknown',
       tail: failed?.tail ?? '',
       round: rounds,
       failures: failures.map((r) => ({ id: r.id, detail: r.detail, tail: r.tail ?? '' })),
     });
+    // No fixer ran, so nothing changed for the checks to judge again.
+    if (fixed === false) return { results, passed: false, rounds: rounds - 1 };
   }
 }

@@ -11,7 +11,10 @@ terminal. The mode tools run on the same kernel: `council_start`, `fanout_start`
 `ultraplan_start`, `ultrareview_start` and `autoloop_start` each create a kernel
 run, and so does an UltraApp build. The modes' result shapes — `CouncilSession`,
 `FanoutSession`, `UltraplanResult`, `UltrareviewResult`, `AutoloopState` — are
-_projected_ from the run record, so `workflow_list` lists every one of them.
+_projected_ from the run record, so `workflow_list` lists every one of them. A mode a session runs on clawo's
+route (`session_send` `mode`, a delegated job; [sessions.md](./sessions.md#modes)) is a kernel run too, started for
+that session ([Runs started for a session](#runs-started-for-a-session)): one of the
+[mode templates](#mode-templates), a swarm node, the goal workflow, or a declarative spec.
 
 The mode engines (`Council`, `Fanout`, the autoloop planner/coder/reviewer
 dispatcher) do the work; the kernel owns lifecycle, persistence and listing. A
@@ -59,12 +62,24 @@ with its running node to be run again, exactly as after a crash, and the next
 resume clears the mark and copies it onto the resume entry. A shutdown is not a
 cancel: only `workflow_cancel` ends a run as `cancelled`.
 
+A run whose process ended without stopping it — killed, or gone with the host —
+has no mark, but no process holds it either: its lease names a process that is
+gone. `workflow_status` reports it `execution: suspended` like a suspended run,
+and `workflow_list` flags it `detached`. Either kind runs again only when
+resumed, and `workflow_cancel` ends either from any process: it claims the run,
+marks its interrupted nodes and the run `cancelled` without running anything,
+counts the spend a goal node checkpointed but never reported in the run's cost,
+and hands the claim back. A run another live process holds is cancelled only
+there (`cancelled: false` here).
+
 Steers survive a restart. They are logged when they arrive and recorded as
 consumed when the node that took them finishes, so on resume every steer no
 finished node consumed is queued again — including one a node was holding when
 it died, which goes to that node's retry. A `goal` node delivers steers into
 the running turn as they arrive, so one delivered before a crash is delivered
-again after the resume.
+again after the resume; one it took and never handed over (the goal ended with
+no turn running) goes back to the queue when the node ends, for the next node,
+and is not counted as consumed by the goal.
 
 **This makes node execution at-least-once, not exactly-once.** There is no
 idempotency key and no side-effect commit marker, so a node that wrote files and
@@ -149,6 +164,12 @@ names four things, and all four are checked on every durable write:
   look abandoned for it. On the same host a live pid is the authority and is never
   judged stale for going quiet; the heartbeat is the fallback for a holder on
   another machine, whose lease goes stale after 60 s without a renewal.
+- **A pid names its owner only within one boot.** On Linux the lease also records
+  the host's boot id and the owner process's start time. A lease taken under
+  another boot is stale, and so is one whose pid is alive but now belongs to a
+  process started at a different time: after a reboot, or once the owner exits,
+  the pid can be reused by an unrelated process and would otherwise keep the run
+  locked. Leases without these fields are judged by the pid alone.
 - **In-process too.** Starting a run whose id is already live retires the
   previous run first. A lease cannot see inside one process, and two live runs
   sharing an id would write over each other's checkpoints.
@@ -172,23 +193,26 @@ is unrecoverable and reads back as "not found".
 
 ## Node kinds
 
-| Kind                                | Does                                                                                                                                                                                                                                                                |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `agent`                             | One session, one turn. A new session per attempt unless `sessionName` pins one                                                                                                                                                                                      |
-| `fanout`                            | N agents in parallel on a shared prompt, optional synthesis pass. Succeeds when at least one agent does                                                                                                                                                             |
-| `council`                           | The council engine; its votes are recorded as advisory. Fails only when the council itself errors                                                                                                                                                                   |
-| `verifier`                          | Runs an acceptance contract, writes evidence — see [`verification.md`](./verification.md). `"contract": "run"` with no run-level contract passes through and verifies nothing; an inline contract with no recognised check is refused at start                      |
-| `human_gate`                        | Parks the run until a person answers; a rejection fails the run                                                                                                                                                                                                     |
-| `router`                            | Picks the next node from declarative conditions; a backwards route is the loop                                                                                                                                                                                      |
-| `subflow`                           | Runs another workflow as a child run and adopts its verdict, with the tree digest the verdict was taken against; a child that ends `unverified` hands up no verdict                                                                                                 |
-| `autoloop`                          | A long-lived Planner / Coder / Reviewer loop; its executor is injected. On the node's first visit (`visits === 1`) the shared fresh-start boundary applies (dirty-worktree refusal + run-local `tasks/<config.runId>/.gitignore`); resume and later visits skip it. |
-| `goal`                              | A `/goal` on one Codex `codex-app` thread or Claude Code session, run until the goal finishes — see [below](#goal)                                                                                                                                                  |
-| `ultraapp_synth`, `ultraapp_deploy` | UltraApp's synth and deploy stages; their executors are injected too                                                                                                                                                                                                |
+| Kind                                | Does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `agent`                             | One session, one turn. A new session per attempt unless `sessionName` pins one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `fanout`                            | N agents in parallel on a shared prompt, optional synthesis pass. Succeeds when at least one agent does. An agent also takes `jsonSchema` (its result's `structured`; the node's `structured` is the array of them), `workspace: 'worktree'` ([below](#worktree-agents-and-picking-a-winner)), `allowedTools` and `disallowedTools` (`claude` and `grok`), `ultracode` (a Claude Code agent's workflows) and `mode` or `command`; agents and the synthesis wait for the background work their turn launches, and return what it reported                                                                                                                                 |
+| `council`                           | The council engine; its votes are recorded as advisory. Fails only when the council itself errors                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `verifier`                          | Runs an acceptance contract, writes evidence — see [`verification.md`](./verification.md). `"contract": "run"` with no run-level contract passes through and verifies nothing; an inline contract with no recognised check is refused at start; `fixer.allowedTools` and `fixer.disallowedTools` (`claude` and `grok`); `commitFixes`, committing what each fix round changed on the directory's branch, so a later node's worktrees have the repair; `candidates` (a fan-out node whose agents worked in worktrees) and `select` (`{ metric?, judges? }`), to pick one of their branches and land it before the checks ([below](#worktree-agents-and-picking-a-winner)) |
+| `human_gate`                        | Parks the run until a person answers; a rejection fails the run. It asks as the orchestrator's `ASK @user` on the run's forum ([Control](#control))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `router`                            | Picks the next node from declarative conditions; a backwards route is the loop                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `subflow`                           | Runs another workflow as a child run and adopts its verdict, with the tree digest the verdict was taken against; a child that ends `unverified` hands up no verdict                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `autoloop`                          | A long-lived Planner / Coder / Reviewer loop; its executor is injected. On the node's first visit (`visits === 1`) the shared fresh-start boundary applies (dirty-worktree refusal + run-local `tasks/<config.runId>/.gitignore`); resume and later visits skip it.                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `goal`                              | One objective on one thread, run until the goal finishes: a Codex `codex-app` thread, a Claude Code session, or a conversation on another engine — see [below](#goal)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `map`                               | One agent per item of an earlier node's structured output, engines in turn, at most 32 items; its own structured output is each item's result, in order                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `swarm`                             | A clawo swarm as one step: a coordinator adds workers on any engines, who work on one board; succeeds when the swarm ends `done`, with the coordinator's summary as output                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `ultraapp_synth`, `ultraapp_deploy` | UltraApp's synth and deploy stages; their executors are injected too                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 ### Spec and node fields
 
-**Engines are fixed when a run starts.** An `agent` or `goal` node, or a fan-out or council agent, that names
-no engine is given the configured default engine (`clawo config`, Claude Code out of the box) in the run's spec
+**Engines are fixed when a run starts.** An `agent` or `goal` node, a fan-out or council agent, a map agent, a
+swarm coordinator, or the fixer of a verifier that repairs (`fixOnFailureRounds` above 0), that names no engine is
+given the configured default engine (`clawo config`, Claude Code out of the box) in the run's spec
 when the run starts, so a resume after the default changed keeps the engine its sessions and threads belong to.
 A run recorded before this was done resumes with what an unnamed engine meant then: Claude Code for sessions,
 Codex for goals.
@@ -209,32 +233,35 @@ With a run-level contract the kernel appends one more node, the verifier
 
 Every node has an `id` and a `kind`, plus these optional fields:
 
-| Field       | Default                                      | Meaning                                                                                                       |
-| ----------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `next`      | the next node in `nodes` order               | Explicit successor; a router ignores it and uses `default`. The run ends after the last node in `nodes` order |
-| `retry`     | `{ "max": 0 }`                               | `max` extra attempts per visit, waiting `backoffMs` (default 1000) × the attempt number between them          |
-| `timeoutMs` | 30 min; none for `autoloop` and `goal` nodes | Wall clock for one attempt                                                                                    |
-| `onFailure` | `fail`                                       | `fail` ends the run; `continue` records the failure and moves on                                              |
+| Field       | Default                                                                                         | Meaning                                                                                                       |
+| ----------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `next`      | the next node in `nodes` order                                                                  | Explicit successor; a router ignores it and uses `default`. The run ends after the last node in `nodes` order |
+| `retry`     | `{ "max": 0 }`                                                                                  | `max` extra attempts per visit, waiting `backoffMs` (default 1000) × the attempt number between them          |
+| `timeoutMs` | 30 min; none for `autoloop` and `goal` nodes; on `fanout`, its agents one after another (below) | Wall clock for one attempt                                                                                    |
+| `onFailure` | `fail`                                                                                          | `fail` ends the run; `continue` records the failure and moves on                                              |
 
 The kind-specific fields:
 
-| Kind                                | Fields                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `agent`                             | `prompt` (required); `engine`, `model`, `effort`, `acpAgent` (a bundled ACP preset id, for `engine: "acp"`); `cwd` (default: the run's); `inputs`, nodes whose output it reads before its prompt (framed as data, at most 12,000 characters each with the path of the whole; a node that has not run is left out); `continueConversation`, to keep one conversation across this node's visits without naming it; `sessionName`, to keep one conversation across visits and nodes (each turn's process stops, and the next start under the name resumes the conversation; the name outlives the run, so make it unique to the run); `permissionMode` (default `bypassPermissions`); `appendSystemPrompt`, standing instructions for the session; `disallowedTools`, tools the session may not use (engines `claude` and `grok`; refused at start on the others)                                                                                                                                                                                                                                                                                                |
-| `fanout`                            | `prompt` (required, the shared task) and `agents` (required); `synthesize`, `synthesisEngine` (default: the configured default engine), `synthesisModel`, `synthesisAcpAgent`, `synthesisPermissionMode` (default `bypassPermissions`); `maxTurnsPerAgent` and `maxBudgetUsd`, per agent; `cwd`; `agentTimeoutMs`. An agent's own `cwd` (absolute, or relative to the node's) starts it in a directory of its own, so agents that each write code do not edit the same files; every result records the `cwd` it ran in. An agent with an `objective` runs as a goal instead of one turn (on any goal engine, `acp` with `acpAgent`; omitted, the configured default if it runs goals; `tokenBudget`, `timeoutMs`, `stallMs`, `capacityRetry` as on a goal node): each goal runs in a child run of one `goal` node, checkpointed in `data.goalRuns`, so a resumed parent reattaches to it instead of starting it again, and its result carries `goal: { runId, status, tokensUsed, threadId }`. Goal agents run beside the turn agents; `synthesize` is refused with them, and the node's `timeoutMs` must cover the longest goal (`fanout_start` sizes it so) |
-| `council`                           | `task` (required) and `agents` (required); `projectDir` (default: the run's cwd); `maxRounds` (default 15, as for `council_start`); `maxTurnsPerAgent` and `maxBudgetUsd`, per agent; `defaultPermissionMode`; `agentTimeoutMs`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `verifier`                          | `contract` (required): an inline contract, or `"run"` for the run-level one; `cwd` (default: the run's); `fixer`, the engine, model, permissions and sandbox of a fix-on-red session (default: the default engine, `bypassPermissions`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `human_gate`                        | `prompt` (required)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `router`                            | `routes` (required): `[{ "when": <condition>, "to": <node id> }]`, first match wins; `default`, taken when nothing matches (omitted: fall through to the next node)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `subflow`                           | `workflow` (required): an inline `WorkflowSpec`, or the id of an existing run, whose stored spec runs again as a new child run. Template names do not resolve here                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `goal`                              | `objective` (required); `engine`, `cwd`, `model`, `effort`, `sandboxMode`, `launcher`, `threadId`, `tokenBudget`, `capacityRetry`, `stallMs`, `acpAgent` (for `engine: "acp"`), `disallowedTools` (`claude` and `grok`; refused at start on the others) — see [Goal](#goal)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `autoloop`                          | `workspace` and `config` (the `autoloop_start` options). Started by `autoloop_start`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `ultraapp_synth`, `ultraapp_deploy` | `appRunId`, `runDir`, `slug`; the deploy stage adds `version` and `codebasePath`. Started by UltraApp builds only: `workflow_start` refuses them, inline subflows included                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Kind                                | Fields                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent`                             | `prompt` (required); `engine`, `model`, `effort`, `acpAgent` (a bundled ACP preset id, for `engine: "acp"`), `a2aAgent` (an A2A agent's preset id or URL, for `engine: "a2a"`); `cwd` (default: the run's); `inputs`, nodes whose output it reads before its prompt (framed as data, at most 12,000 characters each with the path of the whole; a map's items and a fan-out's agents each apart, with an even share of 96,000 characters, between 3,000 and 12,000 each, and a map item's whole reply read from its file; a node that has not run is left out; an agent or goal node's output is read from the handover it posted on the run's forum); `continueConversation`, to keep one conversation across this node's visits without naming it; `sessionName`, to keep one conversation across visits and nodes (each turn's process stops, and the next start under the name resumes the conversation; the name outlives the run, so make it unique to the run; a name of a session already running fails the step, which never takes over a session it did not start); `permissionMode` (default `bypassPermissions`, held to the session a run is for — [below](#runs-started-for-a-session)); `appendSystemPrompt`, standing instructions for the session; `allowedTools`, tools the session runs without asking, and `disallowedTools`, tools it may not use (engines `claude` and `grok`; `allowedTools` is ignored on the others, `disallowedTools` refused at start); `jsonSchema`, a reply that is a JSON value conforming to it, which becomes the node's `structured` output ([below](#structured-output)); `mode` or `command`, its turn as a mode or through an engine command ([below](#modes-and-commands-on-members)); `mergeBranchesOf`, map or fan-out nodes whose agents worked in worktrees, whose branches are listed in the prompt in full and must each (every item or agent that succeeded) be merged into the directory's HEAD once the turn ends, else the node fails naming the one that is not; `commitTurn`, committing what a turn that succeeded changed on the directory's branch, so a later node's worktrees, which start from HEAD, have it (files that were uncommitted before the turn and that it left alone are not part of the commit); `fallbackEngines`, engines the session goes on on when a turn hits a usage limit (see [sessions.md](./sessions.md#going-on-on-another-engine-at-a-usage-limit)) |
+| `fanout`                            | `prompt` (required, the shared task) and `agents` (required); `synthesize`, `synthesisEngine` (default: the configured default engine), `synthesisModel`, `synthesisAcpAgent`, `synthesisA2aAgent`, `synthesisPermissionMode` (ignored — it runs read-only); `maxTurnsPerAgent` and `maxBudgetUsd`, per agent; `cwd`; `agentTimeoutMs`. An agent's own `cwd` (absolute, or relative to the node's) starts it in a directory of its own, so agents that each write code do not edit the same files; every result records the `cwd` it ran in. An agent with an `objective` runs as a goal instead of one turn (on any goal engine, `acp` with `acpAgent`, `a2a` with `a2aAgent`; omitted, the configured default if it runs goals; `tokenBudget`, `timeoutMs`, `stallMs`, `capacityRetry`, `fallbackEngines` as on a goal node). A turn agent's `fallbackEngines` moves its session on a usage limit, as a session's does: each goal runs in a child run of one `goal` node, checkpointed in `data.goalRuns`, so a resumed parent reattaches to it instead of starting it again, and its result carries `goal: { runId, status, tokensUsed, threadId }`. Goal agents start beside the turn agents, and take turns with the other writing agents that share their workspace like any writing agent (see below); `synthesize` is refused with them. A goal agent's `timeoutMs` counts from when the fan-out starts it, a wait for its workspace included; without one, the node's timeout bounds it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `council`                           | `task` (required) and `agents` (required); `projectDir` (default: the run's cwd); `maxRounds` (default 15, as for `council_start`); `maxTurnsPerAgent` and `maxBudgetUsd`, per agent; `defaultPermissionMode`; `agentTimeoutMs`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `verifier`                          | `contract` (required): an inline contract, or `"run"` for the run-level one; `cwd` (default: the run's); `fixer`, the engine, model, permissions and sandbox of a fix-on-red session (default: the default engine, written into the spec when the run starts, and `bypassPermissions`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `human_gate`                        | `prompt` (required)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `router`                            | `routes` (required): `[{ "when": <condition>, "to": <node id> }]`, first match wins; `default`, taken when nothing matches (omitted: fall through to the next node)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `subflow`                           | `workflow` (required): an inline `WorkflowSpec`, or the id of an existing run, whose stored spec runs again as a new child run. Template names do not resolve here                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `goal`                              | `objective` (required); `engine`, `cwd`, `model`, `effort`, `sandboxMode`, `launcher`, `threadId`, `tokenBudget`, `capacityRetry`, `stallMs`, `acpAgent` (for `engine: "acp"`), `a2aAgent` (for `engine: "a2a"`), `disallowedTools` (`claude` and `grok`; refused at start on the others), `nativeGoal` (the engine's own goal loop — see [Native goal loops](#native-goal-loops)), `fallbackEngines` (engines the objective goes on on at a usage limit), `workspaceLock` and `workspaceLockTimeoutMs` (see below), `command` (an engine command each of clawo's goal turns goes through; refused with `nativeGoal` and on `claude` and `codex`), `judge` (judges on other engines decide when the goal is met — [Judges](#judges)) — see [Goal](#goal)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `map`                               | `over` (required): `{ node, field? }`; `agent` (required): an engine binding (`engine`, `model`, `effort`, `acpAgent`, `a2aAgent`) with `prompt` (required, a template: `{{item}}`, `{{item.<key>}}`, `{{index}}`), `permissionMode`, `sandboxMode`, `allowedTools`, `disallowedTools`, `appendSystemPrompt`, `jsonSchema`, `cwd`, `timeoutMs` (one item's turn, default 30 minutes), `workspace: 'worktree'`, `mode` or `command`; `engines`, given to the items in turn; `maxItems` (at most and by default 32); `concurrency`; `cwd`; `maxBudgetUsd`, each item's cap — see [Map nodes](#map-nodes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `swarm`                             | `task` (required); `coordinator` (required): an engine binding with `permissionMode`, `sandboxMode`, `allowedTools`, `disallowedTools`, `appendSystemPrompt`, `fallbackEngines`; `swarm` (required): the swarm spec, as on `session_start` (`engines`, `maxWorkers`, `maxTurns`, `turnTimeoutMs`); `cwd`; `timeoutMs` (default 2 hours) — see [Swarm nodes](#swarm-nodes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `autoloop`                          | `workspace` and `config` (the `autoloop_start` options). Started by `autoloop_start`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `ultraapp_synth`, `ultraapp_deploy` | `appRunId`, `runDir`, `slug`; the deploy stage adds `version` and `codebasePath`. Started by UltraApp builds only: `workflow_start` refuses them, inline subflows included                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 An entry in a fan-out's or council's `agents` takes `name` (required), `engine`,
-`model`, `effort`, `acpAgent`, `persona`, `prompt`, `permissionMode`, `sandboxMode`
+`model`, `effort`, `acpAgent`, `a2aAgent`, `persona`, `prompt`, `permissionMode`, `sandboxMode`
 (forwarded to the seat's session; how a mode is applied is engine-specific) and
-`baseUrl`; a council agent also takes `ultracode` and
+`baseUrl`, and `mode` or `command`; a fan-out agent also takes `jsonSchema`, `workspace`, `allowedTools`,
+`disallowedTools` and `ultracode`, and a council agent `ultracode` and
 `emoji` (shown with its name in its charter and the transcript). An agent
 node and each of these entries use `engine`, `model` and `effort` the same way;
 `effort` accepts `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, or `auto`, and
@@ -242,6 +269,11 @@ omitting any of them preserves the session default. `customEngine` is not a spec
 field — a spec is written to disk and a custom-engine config can carry
 credentials — so custom engines reach a run in memory, through `fanout_start` or
 `council_start`, and are re-supplied on resume as described above.
+
+A fan-out's synthesis pass always runs read-only — `permissionMode: "plan"` and
+`sandboxMode: "read-only"` (`plan` alone on `acp`, which cannot be held to a
+sandbox) — whatever `synthesisPermissionMode` says: it reads the agents' answers
+and writes one of its own, in the directory the agents shared.
 
 A council agent's `persona` is its role; one with no `persona` uses its `prompt`
 instead. Fan-out agents may also set `persona` for role instructions. When no non-empty
@@ -259,16 +291,210 @@ fan-out agent's) is checked at start as a session's is, so a system or credentia
 On `fanout` and `council`, `timeoutMs` bounds the whole node and `agentTimeoutMs` one
 agent's send (30 minutes by default on both). A fan-out writes each agent's output, and the synthesis, to
 `outputs/<agent>.md` and `outputs/synthesis.md` in the run directory, and its results name them (`outputFile`,
-`synthesisFile`); an agent whose send timed out is `timedOut: true`, with what it had streamed as its output. They differ because agents beyond the free session slots wait for one, so
+`synthesisFile`); an agent whose send timed out is `timedOut: true`, with what it had streamed as its output. They differ because agents beyond the free session slots wait for one, and writing agents that share a workspace take turns, so
 the node can run several agents' worth of time. Without `agentTimeoutMs`, `timeoutMs`
-serves as both. `fanout_start`, `ultrareview_start`,
+serves as both. A `fanout` node without `timeoutMs` is bounded for the worst case — each turn agent's
+`agentTimeoutMs` plus 30 s to start, then the synthesis, then each goal agent's `timeoutMs` (30 minutes when it
+sets none) plus 30 s, one after another. `fanout_start`, `ultrareview_start`,
 `council_start` and the built-in `fanout`, `council` and `solve` workflows set both: the
 agent's own default, and a node bound for the worst case — one agent at a time, every
 retry taken.
+Cancelling a fan-out (the run, or `fanout_abort`) stops its agents' turns in flight, one still starting included,
+and starts no other.
+
+`agent`, `fanout` and `goal` nodes also take `workspaceLock` (`serialize`, the default, or `off`), passed to
+their sessions as the session field ([sessions.md](./sessions.md#workspace-turns)): sessions that can write to
+the same workspace — one git work tree, or one directory outside git — take turns, across runs and every clawo
+process on the machine. A goal holds its workspace while the goal is active, since its turns follow one another
+without a send; a writing session in the same workspace waits for the goal to stop, finish or be paused, and a
+goal set or resumed while another writer holds the workspace waits for it. A `goal` node also takes
+`workspaceLockTimeoutMs`, how long it waits each time (default one hour).
+
+A fan-out's writable agents that share a workspace — turn agents and goal agents alike — therefore run one after
+another, inside the node's worst-case bound above: a goal agent keeps the workspace for its goal's whole active
+stretch, and lets it go while its goal is paused or waits out a usage limit. Its read-only agents (read-only as
+[sessions.md](./sessions.md#workspace-turns) defines it) and agents each in a workspace of their own (a git work
+tree of its own, such as another worktree or clone, or a directory of its own outside git) run in parallel. Every
+agent of a fan-out waits for its workspace for as long as the node may run (the node's `timeoutMs`, or the bound
+above). `workspaceLock: "off"` on the node runs its writable agents in parallel too, where they may overwrite each
+other's edits. A run with `isolation: "worktree"` works in a workspace of its own.
 
 Parallelism is the `fanout` node rather than a general parallel/join construct.
 Fan-out is the shape every existing mode actually needed, and a join barrier would
 add failure modes (partial joins, orphaned branches) that nothing here exercises.
+
+### Structured output
+
+An `agent` node with `jsonSchema` — the schema object, its JSON text, or a file path relative to the node's
+directory — asks for a reply that is one JSON value conforming to it. The value, validated as a session's
+`jsonSchema` reply is ([sessions.md](./sessions.md#sending-messages)), is the node's `structured` output on the run
+record; a reply that carries none fails the node, and a visit that produced none clears the last one. A `map` node's
+`structured` is an array in its items' order: each item's value with `agent.jsonSchema`, its reply text without,
+`null` for an item that failed. A `fanout` node whose agents have `jsonSchema` has the same array in its agents'
+order, each agent's value also on its result as `structured`; `data.results[i]` carries no value of its own.
+
+A node keeps at most 256,000 characters of structured output. An array's values share that evenly (about 7,900
+characters each for 32 items, 85,000 for 3), each held once; a value over its share fails its item, with `no
+structured output: the structured output is N characters, more than the M each of the node's K values may take
+(256000 together)`. What reads `structured`: a `structured_eq` route ([Routing](#routing-is-not-an-expression-language)),
+a later `map` node's `over`, and a mode's result.
+
+### Map nodes
+
+A `map` node runs one agent per item of an earlier node's structured output: `over: { node, field }` names the
+array (`field` a dotted path, `items` or `review.findings`; empty, the value itself). Each item gets one turn of a
+session of its own, with `agent.prompt` filled in for it: `{{item}}` is the item (a string as it is, anything else
+as JSON), `{{item.<key>}}` one field of an object item, `{{index}}` its 1-based position. The item came from an
+agent, so it is fenced as data; a prompt that names no `{{item…}}` gets the item after it.
+
+```json
+{
+  "id": "research",
+  "kind": "map",
+  "over": { "node": "plan", "field": "questions" },
+  "engines": ["codex", "claude:opus", "agy"],
+  "agent": { "prompt": "Research this sub-question and cite your sources: {{item}}", "sandboxMode": "read-only" }
+}
+```
+
+- `engines` (`"codex"`, `"claude:opus"`, `"acp:<preset>"`) are given to the items in turn, each item taking its
+  model and effort from its own entry; absent, every item runs on the agent's engine. A custom engine is refused.
+- At most `maxItems` items run (32, the default and the limit); the rest are cut, and the node's output says how
+  many. No more run at once than there are free session slots, and `concurrency` when set. The results are in the
+  items' order whatever order they finish in; each item's reply is written to `outputs/<node>-<n>.md` in the run
+  directory.
+- `agent.timeoutMs` bounds one item's turn (30 minutes by default, longer for an item that runs as a mode or a
+  command that needs it); `maxBudgetUsd` caps each item's session, held to what is left of the run's. Under a run
+  cap, the items running at once each reserve a share of what is left — the least of the node's `maxBudgetUsd` and
+  what is left divided by the items that may start — and give back what they did not spend when they end; an item
+  waits while the running ones hold all of it, and the node fails with `the run's budget is spent (maxBudgetUsd)`
+  only when nothing is left and no item runs.
+- `agent.workspace: 'worktree'` runs each item in a git worktree of its own on the branch
+  `clawo/fanout-<run>/<node>-item-<n>` (`<node>-v<visit>-item-<n>` on a revisit, which starts from HEAD as it is then,
+  and `<node>-v<visit>a<attempt>-item-<n>` on a retry, so it never works in the worktree of the attempt the kernel gave
+  up on, which may still be running), as a fan-out agent's: what the item leaves is committed to its branch and the
+  worktree removed; the branch and commit are on the item's result and named in the output's heading for it. It is
+  refused with `agent.cwd`.
+- `agent.allowedTools` and `agent.disallowedTools` reach an item on Claude Code or Grok; an item on another engine
+  runs without the allowed ones and is refused with denied ones, as is an item on the agent's own engine whose
+  `fallbackEngines` names an engine that cannot hold them.
+- `agent.mode` runs every item as that mode, `agent.command` each item on the agent's own engine through that
+  command ([below](#modes-and-commands-on-members)).
+- The node succeeds when at least one item does.
+
+### Swarm nodes
+
+A `swarm` node runs a clawo swarm ([sessions.md](./sessions.md#swarm)) as one step: a coordinator session, on the
+engine `coordinator` names, gets `task`, adds workers on any engines (`swarm.engines`), and they work and talk on
+the swarm's board until the coordinator writes `<swarm-done>`. It runs unattended, so a swarm whose members are all
+idle with nothing to read ends `stalled`. The node succeeds only when the swarm ends `done`, with the coordinator's
+summary as its output and the coordinator's and workers' spend as its cost; it runs for 2 hours when it sets no
+`timeoutMs`. The coordinator carries the run (`ownerRunId`), so its turns are on the run's ledger and its workers'
+spend counts in the tree of the session the run was started for; it is kept off the standing forum. Cancelling the
+node stops the coordinator, which ends the swarm `stopped` with its workers, also when it comes while the
+coordinator starts. A coordinator takes no `mode` or `command` (a worker does: `<swarm-add mode command>`), nor a
+custom engine. It takes `allowedTools` and `disallowedTools` (engines `claude` and `grok`), which its workers take
+as a swarm's do ([sessions.md](./sessions.md#swarm)). In a run started for a session it is held to the run's
+`permissionLimits` as every agent is — permission mode, sandbox, tool lists, `bypassPermissions` only where the
+session bypasses — and refused on an engine, or with a fallback engine, that cannot hold the tools the session
+denies.
+
+### Worktree agents and picking a winner
+
+A fan-out agent with `workspace: 'worktree'` runs in a git worktree of its own, on a branch of its own from the
+fan-out directory's HEAD (`clawo/fanout-<run>/<node>-<agent>`, the worktree under `~/.claw-orchestrator/worktrees`). What it leaves is committed to the branch when it ends and
+the worktree removed; its result names `branch`, `commit` and `worktree`. It is refused with the agent's own `cwd`.
+A retry or a revisit of the node works on a branch and in a worktree of its own,
+`clawo/fanout-<run>/<node>-v<visit>a<attempt>-<agent>`, started from HEAD as it is then, so it never works where the
+attempt the kernel gave up on may still be running; the first attempt of the first visit keeps the plain name.
+
+A `verifier` with `candidates: "<fanout node>"` picks one of those branches and lands it in its directory before it
+checks the tree:
+
+1. Each candidate is checked against the contract in a worktree of its branch (the one the fan-out recorded),
+   without fix rounds; one whose required checks fail is out. The checks include the protected-tests check against
+   the tests as the run found them ([verification.md](./verification.md#protected-tests)), comparing only the files
+   the candidate changed, committed or not: a candidate that changed the tests its checks run is out, and is never
+   landed.
+2. Among those left, a `metric` check of the contract ranks them (`select.metric` names one; default its first).
+3. Still tied, `select.judges` — read-only judge sessions, `[{ engine, model? }]` — compare them, the majority
+   winning; the judges share what is left of the run's budget evenly, and none runs once it is spent.
+4. A tie nothing breaks goes to the agent listed first.
+
+The winner is landed with a check that touches no tree first (`git merge-tree`), then the verifier checks the
+landed tree as usual. Why the winner won is on the node's `data.selection` (`winner`, `branch`, `decidedBy`,
+`reason`, each candidate's result). `select` needs `candidates`; a judge takes no `mode` or `command`.
+
+### Modes and commands on members
+
+An `agent` node, a fan-out or council agent and a map node's agent take `mode` (its turn runs as a mode) or
+`command` (its turn goes through an engine command), as `session_send` runs a send with them
+([sessions.md](./sessions.md#modes)). A map's `command` applies to the items on the agent's own engine, its `mode` to
+every item. A `goal` node and a fan-out goal agent take `command` only: each of clawo's goal turns goes through it on
+the goal's own engine, not after a failover; it is refused with `nativeGoal` and on `claude` and `codex`, whose goal
+loops run themselves, and a goal refuses `mode`, being a mode of its own. A spec is refused before it runs for `mode`
+with `command`, `mode` with `jsonSchema`, an unknown verb, and `mode` or `command` on a swarm coordinator, a verifier's
+fixer or a judge. A member that runs as a mode or a command gets at least that mode's or command's own time, past
+`agentTimeoutMs` or the map's item timeout, and the node's budget counts it. A member's mode is held to the engines
+the session the run was started for may delegate to, and in a workflow an agent wrote it is held as a delegate's
+([below](#workflows-an-agent-writes)).
+
+### Runs started for a session
+
+A run started for a session — a mode on clawo's route, a delegated job, a workflow an agent wrote — carries it as
+`parentSession` (`StartOptions.parentSession`; `SessionManager.workflowStart` takes it), into its subflows and a
+fan-out's goal runs too, and every node sees it. The run's sessions carry the run (`ownerRunId`), so the session
+manager counts the run in that session's tree: its spend, live, against the session's caps; its being busy; its
+stop and interrupt, which cancel the run; its workspace lineage. The run's outcome row names `parentSession`.
+
+Such a run also carries the session's limits, `permissionLimits` (`StartOptions.permissionLimits`, set from the
+session when none is given), into its subflows and fan-out goal runs. Every agent its nodes start without
+permissions of its own — fan-out and council agents, agent and map sessions, a verifier's fixer — is held to them:
+never further than the session may go ([sessions.md](./sessions.md#modes), how the agents are held). Fan-out agents,
+council seats and fixers that name no permission mode bypass permissions only where the session does, and an agent
+on an engine that cannot hold the tools the session denies is refused, as is an agent, map item, fan-out agent or
+swarm coordinator whose `fallbackEngines` names such an engine. A swarm node's coordinator is held the same way,
+and its workers take its tool lists; a goal's judges run with the session's denied tools
+([Judges](#judges)). An agent that asks for `plan` counts as one that only reads where its engine has a plan mode
+(Codex and OpenCode have none, and their sandbox decides); under limits that do not bypass permissions, a writer
+on OpenCode or a custom engine, which neither a permission mode nor an OS sandbox can hold, runs read-only (`plan`,
+sandbox `read-only`). A run with no limits runs as before: `bypassPermissions` where a node names none.
+
+### Workflows an agent writes
+
+A spec marked `authoredBy: 'agent'`, or one posted with a session's token to the sessions' endpoint route
+`workflow/start` (`{ spec, contract?, name?, timeoutMinutes? }`, only for a session with `delegation`), is held to
+the session it came from before it starts:
+
+- **Refused**: `human_gate` (nobody answers an agent's run), `autoloop` and UltraApp nodes, a subflow by name,
+  `launcher`, `customEngine` or the custom engine, `secrets`, `allowedTools`, an ACP or A2A agent given inline
+  rather than by preset or URL, `sessionName`, `threadId` and `claudeAccount` anywhere in the spec (another
+  session's name, a goal's thread or a login are not the agent's to take), and contract checks that run on the host
+  (`command`, `metric`, `http`, `screenshot`) unless the session runs commands unsandboxed with permissions
+  bypassed. A workflow a member's `mode` carries is held to the same rules.
+- **Clamped to the session**: every agent's permissions and sandbox (a read-only session's agents only read; a Codex
+  session counts as `workspace-write`), its engines (`delegation.engines`), its directories (inside the session's),
+  the budget (what is left under the session's caps; refused at the cap), and the bounds: at most 12 nodes,
+  subflows' included, 8 agents per fan-out or council, 8 swarm workers at a time, and `maxNodeVisits` 20. A swarm
+  node with no coordinator gets one held as a named one is, and a verifier that repairs with no fixer gets one held
+  to the session; when the session lists engines, both run on the first of them.
+- **Members' modes**: a member's `mode` is held as a delegate's: its verb to the session's `delegation.modes`, its
+  engines, route and goal judges to `delegation.engines`, its contract checked as the workflow's and counted as the
+  agent's own (self-assessed), and a declarative workflow it carries normalized as this one is. A session working
+  for the run runs its modes as the agent's too, held to the session the workflow came from.
+- **Linked**: the run's `parentSession` is the session, and a contract sent with the token, or one the spec
+  carries, is the agent's own: a pass of it is self-assessed, so the run ends `unverified` rather than `verified`
+  and says so (`RunRecord.selfAssessed`, and `verification.selfAssessed` on `workflow_status`;
+  [verification.md](./verification.md)). A contract the caller supplies decides as usual.
+
+The `workflow/start` route runs the spec as one of the session's delegations ([sessions.md](./sessions.md#delegation)):
+the `workflow` mode on clawo's route, held to `delegation.modes` and `maxChildren`, given 60 minutes unless
+`timeoutMinutes` says otherwise, and kept as one of the session's agents (`name`, else `d<n>`), which
+`delegate_list`, `delegate_wait` and `delegate_stop` reach and whose end sends the session a notice. A spec's own
+`cwd`, a directory inside the session's, is kept.
+
+A spec marked `authoredBy: 'agent'` with no session named is held to the directory it runs in. A caller's own spec
+without `authoredBy` starts as given.
 
 ## Routing is not an expression language
 
@@ -282,13 +508,17 @@ surface. These closed forms are evaluated and nothing else:
 { "type": "node_succeeded", "node": "verify" }
 { "type": "verified",       "node": "verify" }
 { "type": "visits_lt",      "node": "implement", "n": 4 }
+{ "type": "structured_eq",  "node": "check", "field": "verdict", "value": "fail" }
 { "type": "and",            "all": [ /* … */ ] }
 ```
 
 `node_failed` and `node_succeeded` read the named node's current state (a node
 that has not run is neither). `verified` holds when the named node produced
 evidence and the run's current verdict is `verified`. `visits_lt` counts how many
-times control has entered the node. Routes are tried in order and the first match
+times control has entered the node. `structured_eq` holds when the named node succeeded and a field of
+its structured output ([Structured output](#structured-output)) equals a JSON scalar: `field` is a dotted path
+(`verdict`, `review.blocking`, `items.0.id`; empty, the value itself), and the comparison is strict, so `"1"` is
+not `1`. Routes are tried in order and the first match
 wins.
 
 `and` is the only recursive one, and nesting is capped at six deep; an `and` with
@@ -364,12 +594,12 @@ test suite would double the most expensive part of the run to learn nothing new.
 defaults to `solve`); `clawo solve`, `clawo fanout` and `clawo goal` build the same
 specs and post them.
 
-| Template  | Nodes                                                                                                                                                                    | Arguments                                                                                                                                                                                         |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `solve`   | `triage` (fan-out) → `approve` (human gate, only with `humanGate`) → `implement` (agent) → `review` (fan-out, only with `reviewers`) → `verify` → `repair-gate` (router) | `agents` (the triage scouts; default one agent on the default engine), `implementer` (`engine`, `model`), `reviewers`, `humanGate`, `maxRepairs` (default 3), `contract`                          |
-| `council` | `council`, then `__verify` when a contract is declared                                                                                                                   | `agents`, `maxRounds` (default 15), `contract`                                                                                                                                                    |
-| `fanout`  | `fanout`, then `__verify` when a contract is declared                                                                                                                    | `agents`, `contract`                                                                                                                                                                              |
-| `goal`    | `goal` → `verify` → `repair-gate` (router); `task` is the objective. See [below](#goal)                                                                                  | `engine` (`claude`, `codex`, `agy`, `grok`, `cursor`, `opencode` or `acp`; omitted, the configured default), `acpAgent`, `model`, `tokenBudget`, `launcher`, `maxRepairs` (default 1), `contract` |
+| Template  | Nodes                                                                                                                                                                    | Arguments                                                                                                                                                                                                                          |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `solve`   | `triage` (fan-out) → `approve` (human gate, only with `humanGate`) → `implement` (agent) → `review` (fan-out, only with `reviewers`) → `verify` → `repair-gate` (router) | `agents` (the triage scouts; default one agent on the default engine), `implementer` (`engine`, `model`), `reviewers`, `humanGate`, `maxRepairs` (default 3), `contract`                                                           |
+| `council` | `council`, then `__verify` when a contract is declared                                                                                                                   | `agents`, `maxRounds` (default 15), `contract`                                                                                                                                                                                     |
+| `fanout`  | `fanout`, then `__verify` when a contract is declared                                                                                                                    | `agents`, `contract`                                                                                                                                                                                                               |
+| `goal`    | `goal` → `verify` → `repair-gate` (router); `task` is the objective. See [below](#goal)                                                                                  | `engine` (`claude`, `codex`, `agy`, `grok`, `cursor`, `opencode`, `acp` or `a2a`; omitted, the configured default), `acpAgent`, `a2aAgent`, `model`, `tokenBudget`, `nativeGoal`, `launcher`, `maxRepairs` (default 1), `contract` |
 
 `solve` is the shape above: the triage and review fan-outs add a synthesis pass
 when they have two or more agents, `implement` and `review` continue on failure so
@@ -384,17 +614,68 @@ has two or more agents; `clawo fanout` synthesizes only with `--synthesize`.
 
 These are ordinary specs, not privileged paths. UltraApp's builds run one more
 built-in, `ultraapp` (`synth` → `build`, a verifier → `deploy`, when there is
-somewhere to deploy to), which only UltraApp starts.
+somewhere to deploy to), which only UltraApp starts. The five `mode-*` templates are
+[below](#mode-templates).
+
+## Mode templates
+
+clawo's own versions of the modes ([sessions.md](./sessions.md#modes)) are five built-in templates, ordinary
+declarative specs whose agents may be on any engines. A mode on clawo's route runs one of them, and
+`workflow_start` starts them by name (`template: "mode-boost"`, …, with `task`, `modeOptions`, `contract`,
+`maxBudgetUsd` and `isolation`):
+
+| Template             | Nodes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode-boost`         | `implement` → `improve-1` … `improve-<rounds>` (each on the next engine, breaking and fixing the work; on a task that only reads, challenging and extending the answer) → `verify` (with a contract) → `check` (a read-only coordinator, structured verdict `pass` / `fail` with findings) → `gate`, which sends the work back to the last improver, whose conversation goes on with the findings, up to 2 times while the check says `fail` or the contract is red (where the agents write) → `report`                                                                                                                                                                                                                                                                        |
+| `mode-teamwork`      | `plan` (structured work items) → `implement` (a map, one implementer per item, each in a worktree of its own when the team writes) → `integrate` (merges every item's branch; after its turn each succeeded item's branch must be merged into HEAD, one retry, and its changes are committed) → `test` (the contract's verifier, its repairs committed; or, with no contract, a tester who writes tests, committed, whose checks are self-assessed) → `test-gate` (red tests go back to the integrator) → `audit` (a fresh, read-only auditor on another engine than the integrator's, with none of the team's context: `victory` or `continue` with findings) → `audit-gate`, which sends the findings, one per implementer, to `fix` (a map) up to `rounds` times → `report` |
+| `mode-best-of-n`     | Writing: `candidates` (a fan-out of `n` agents, each in a worktree of its own) → `select` (a verifier with `candidates`: the contract, then `judges` judges, lands the winner). Read-only: `candidates` (structured answers) → `judge-1` … `judge-<judges>` → `select`, a read-only agent that names the winner by the votes, why, and its answer (structured)                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `mode-deep-research` | `plan` (2-6 sub-questions, default 4) → `research` (a read-only map, one researcher per sub-question) → `draft` (a cited report) → `critic-1` … `critic-<judges>` (checking its claims against the sources) → `report` (the synthesizer's final pass, which fixes, weakens or drops each unsupported claim once)                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `mode-review`        | `review` (a read-only fan-out of `n` reviewers, each with its own lens — correctness, security, performance, tests, maintainability, in turn — and structured findings) → `refute-1` … `refute-<judges>` (maps over the reviewers' findings, each refuter on an engine other than the batch's reviewer where there is one) → `report` (the findings that survive, ranked, structured)                                                                                                                                                                                                                                                                                                                                                                                          |
+
+Shared rules:
+
+- Roles take `engines` in turn, in the order they first act; a bare engine runs its default model. A map's items
+  take the engines in turn, each with its own entry's model.
+- A read-only input makes every agent read only (`plan`, sandbox `read-only`) with nothing in a worktree;
+  `mode-deep-research` and `mode-review` always only read, and checkers, judges, critics, refuters and auditors only
+  read whatever the input.
+- A role that only reads (teamwork's planner, a checker, judge, critic, auditor, refuter or reporter, and every agent
+  of a run that only reads) runs on an engine that can be held to reading in the run's directory. grok and Cursor
+  hold a read-only agent in grok's OS sandbox (Cursor once `cursor-agent` runs the unified Grok CLI), which cannot
+  hold a project under the temp directory and runs only on macOS and Linux; there the role moves to the next of the
+  run's engines that can read in that directory, and a run that only reads takes only those engines, where any can.
+  With none, the role stays on its engine, whose start is refused with the reason.
+- No agent goes further than the session the mode runs for: its permission mode, sandbox and tool lists hold every
+  agent, map item, fan-out candidate and fixer ([Runs started for a session](#runs-started-for-a-session)), and a
+  session that denies tools refuses an engine that cannot be held to that. A custom engine cannot be one of the
+  engines.
+- `maxBudgetUsd` is the run's cap; best-of-n's judges share what is left of it evenly. `timeoutMinutes` bounds every
+  node and turn, and the mode runner bounds the whole run by it.
+- A contract runs in a verifier the template places before its last node, so the kernel appends none after it. In a
+  run that writes, every agent's task carries what the contract checks, each check listed, and, unless it sets
+  `protectTests: false`, that the tests and test and check configuration that exist when the run starts, and its
+  `protectPaths`, may not be changed or deleted, since the run is refuted when one is; a new test file of the agent's
+  own is fine ([Protected tests](./verification.md#protected-tests)).
+- The last node writes the answer as its output, and its structured output where it has one (`mode-review`, and
+  `mode-best-of-n` when it only reads). Run as a mode, a run that stopped before its last node answered (at its cap,
+  at its time, on an interrupt) returns the output of the newest step that holds its work — `draft`, the last
+  `improve-<n>` or `implement`, `integrate`, `review`, `candidates` — marked as partial
+  ([sessions.md](./sessions.md#modes)).
+- Judges, synthesizers and reports read each fan-out or map answer apart, with an excerpt of its own (`inputs`).
+
+`modeOptions` (`workflow_start`): `engines` (default: the engines of `agents`, else the configured default engine),
+`n`, `rounds`, `judges`, `readOnly` and `timeoutMinutes`, with the bounds and defaults of a mode's options
+([sessions.md](./sessions.md#modes)). `isolation: "worktree"` applies to the templates that write.
 
 ## Goal
 
 A `goal` node runs one goal on one thread: a Claude Code session
 (`"engine": "claude"`, see [On Claude Code](#on-claude-code)), a Codex
 `codex-app` thread (`"engine": "codex"`), or a conversation on `agy`, `grok`, `cursor`,
-`opencode` or `acp`, where clawo runs the loop turn by turn (see
+`opencode`, `acp` or `a2a`, where clawo runs the loop turn by turn (see
 [On other engines](#on-other-engines)). A goal with no engine takes the
 configured default engine when the run starts (Claude Code out of the box), and
-a default no goal runs on (`acp`, which needs a preset, or `custom`) is refused then, as is a goal that names an engine no goal runs on. Codex's app-server runs the goal itself:
+a default no goal runs on (`acp` or `a2a`, which need their agent named, or `custom`) is refused then, as is a goal that names an engine no goal runs on. Codex's app-server runs the goal itself:
 `thread/goal/set` starts its turn loop, which keeps going until the goal is
 `complete`, out of budget, `blocked`, or stopped by a usage limit. The node adds
 what an unattended run needs around that loop.
@@ -415,6 +696,7 @@ what an unattended run needs around that loop.
   "capacityRetry": { "max": 20, "backoffMs": 60000 }, // default
   "stallMs": 300000, // default 5 min
   "timeoutMs": 86400000, // optional wall-clock budget; no default
+  "fallbackEngines": ["claude", "agy"], // optional: where the objective goes on at a usage limit
 }
 ```
 
@@ -449,6 +731,26 @@ what an unattended run needs around that loop.
   the session to the next available account, continuing the same conversation, and the goal resumes at once
   without spending an attempt (`accountSwitches` in the node's data). Only when no other account is
   available does it wait as above. See [multi-engine.md](./multi-engine.md#claude-accounts-and-rotation).
+- **At a usage limit the objective goes on on another engine.** With `fallbackEngines` (goal engines
+  only: `"codex"`, `"agy:gemini-4-neon"`, `"acp:<preset>"`; omitted, the defaults file's
+  `fallbackEngines` for the goal's engine), a goal that stops `usageLimited` — or a Codex goal `blocked` on
+  an account limit (`usageLimitExceeded`, `rateLimitExceeded`, a spend limit) — goes on on the next engine
+  in the list instead of waiting, after Claude Code's other accounts. A read-only goal whose list, its own
+  or the defaults file's, names Claude Code is refused at start, and fails before opening a session when
+  the defaults file names Claude Code only by the time it starts or resumes. A goal there starts on a new thread
+  with the objective and, in front of it, what the engine before handed over: that it stopped on a usage
+  limit and why, its last reply (at most about 3,000 characters), and to check the workspace before relying
+  on it. The failing checks of a red verdict in force go with it. It is the same node: `tokensUsed`,
+  `timeUsedSeconds` and `costUsd` run on across engines (`carried` holds what the engines left used), a
+  `tokenBudget` covers them all, and the run's ledger row splits the spend by engine (`spentBefore`). The
+  node's data shows the engine it is on (`fallback`, the index into the goal's own engine then its
+  `fallbackEngines`; `engine`, `model`, `threadId`) and every move in `failovers: [{ from, to, at, reason,
+resetsAt? }]`; `clawo workflow show` prints them. An engine left is set aside until its limit lifts (the
+  reset time it gave, or an hour), so a later limit moves on to the next engine, wrapping around to the
+  goal's own once it is no longer set aside; an engine that does not start or does not take the goal is set
+  aside too. With every engine set aside the goal is back on the thread it had and waits out the limit as
+  above. A failover is not a resume attempt. A resumed run reattaches the thread of the engine it was on.
+  `disallowedTools` refuses a fallback engine that cannot hold it (only `claude` and `grok` can).
   Codex also marks a goal `blocked` when its turn fails on one of those capacity
   errors (a model at capacity ends the turn with `serverOverloaded`); that goal is
   resumed the same way, on the same thread. A goal `blocked` for any other reason
@@ -472,7 +774,15 @@ what an unattended run needs around that loop.
   verdict on its own first visit.
 - **Steering is live.** `workflow_steer` text goes into the running turn through
   `turn/steer`; with no turn running it waits for the next one. Text queued
-  before the goal is set is put in front of the objective.
+  before the goal is set is put in front of the objective. On a run with a
+  forum the steer also arrives as the user's post, pushed to the goal; it is
+  handed over once, and a post pushed to the goal is recorded as delivered
+  only once it is in a turn. A steer the goal took and could not hand over
+  before it ended goes back to the run's queue, for the next node. On Codex
+  the forum brief in front of the objective is the short one (at most five
+  posts a section, no listing of every title), to leave room in the
+  4,000-character objective; a steer that the objective's cut leaves out is
+  steered into the running turn instead, or goes back to the run's queue.
 - **A finished goal takes news.** A revisit of a goal that ended, with no new red
   verdict, normally returns its result without starting it again. When something
   reached it after it ended — a steer, or a forum post that names it and that it
@@ -530,16 +840,21 @@ stream-json mode:
 - `tokensUsed` counts the session's input, output and cache-write tokens, and is
   carried across reopened processes. Cache reads are not counted: every turn
   re-reads the whole cached conversation, which would spend a budget on re-reading. `tokenBudget` counts from when the current
-  objective was set; past it the turn is interrupted and the goal ends
-  `budgetLimited`. `sandboxMode` does not apply; put the boundary in `launcher`.
+  objective was set, across pauses, and also in a session reopened after its process exits or by a
+  resumed run: the node keeps where on the thread the objective was set and hands it back. Past it the turn is interrupted and the goal ends
+  `budgetLimited`. The loop runs with permissions bypassed, so a goal on Claude Code with
+  `sandboxMode: 'read-only'` fails at start, as does a read-only goal whose `fallbackEngines` (its own,
+  or the defaults file's for its engine) name Claude Code; put the boundary in `launcher`, or run a
+  read-only goal on another engine.
 
 ### On other engines
 
-Antigravity (`agy`), Grok Build (`grok`), Cursor (`cursor`), OpenCode (`opencode`) and ACP agents
-(`acp`, with `acpAgent` naming the preset) have no goal loop of their own: each
-send is one turn, and the turn ends when the model stops. On them the node's
-session goes through `TurnGoalSession`, which runs the loop itself on one
-conversation:
+On Antigravity (`agy`), Grok Build (`grok`), Cursor (`cursor`), OpenCode (`opencode`), ACP agents
+(`acp`, with `acpAgent` naming the preset) and A2A agents (`a2a`, with `a2aAgent` naming the preset or
+URL) each send is one turn, and the turn ends when the model stops. By default the node's session
+goes through `TurnGoalSession`, which runs the loop itself on one conversation (agy, Grok, Cursor
+and OpenCode 2 can run their own loop instead; see
+[Native goal loops](#native-goal-loops)):
 
 - The first turn is the objective followed by a short protocol: when the
   objective is achieved the agent ends its reply with the line `GOAL COMPLETE`,
@@ -557,10 +872,11 @@ conversation:
   `blocked`. So is an agent that ends 30 turns in a row without declaring
   anything. One turn may run 3 hours; one that runs longer is a failed turn.
 - The conversation id is the thread id: the engine's own (agy's conversation,
-  grok's and opencode's session, the ACP agent's session). A new conversation
+  grok's and opencode's session, Cursor's chat, the ACP agent's session, the A2A agent's context). A new conversation
   has one only after its first turn, and the node checkpoints it then; a repair
   visit and a reattach after a crash resume it. A resumed conversation that
-  comes back under another id ends the goal `blocked` rather than starting over.
+  comes back under another id ends the goal `blocked` rather than starting over,
+  and so does one the engine no longer has (agy 1.5.20 and later: `conversation "<id>" not found`).
 - Steers reach the turn in flight where the engine takes input mid-turn, and
   otherwise open the next turn. A turn in flight cannot be cut short: a pause
   or a spent budget takes effect when it ends, and cancel stops the session.
@@ -569,6 +885,42 @@ conversation:
 
 The same holds for a fan-out agent with an `objective`, which runs as a child
 run of one goal node: a team of goals can mix engines.
+
+### Native goal loops
+
+Antigravity, Grok Build, Cursor and OpenCode 2 have a goal loop of their own.
+`"nativeGoal": true` on the node (`nativeGoal` on the `goal` template,
+`clawo goal --native-goal`) runs the engine's loop instead of `TurnGoalSession`,
+behind the same node: the thread id is checkpointed, a stall or a usage limit is
+resumed within `capacityRetry`, and the template's verifier judges the tree. On
+an engine with no loop of its own (`acp`, OpenCode 1) the flag fails the node at
+once with `a native goal loop is not supported on <engine>`; without the flag
+nothing changes. Claude Code and Codex run their own loop either way, so the
+flag changes nothing there. What each adapter reads the goal's state from is in
+[multi-engine.md](./multi-engine.md).
+
+The two loops trade differently:
+
+|                  | clawo's turn loop (default)                                                             | the engine's own loop (`nativeGoal`)                                                                                                                     |
+| ---------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Turns            | one send per turn, the `GOAL COMPLETE` / `GOAL BLOCKED` line decides                    | the engine decides when to go on and when the goal is met                                                                                                |
+| Steers           | reach the turn in flight where the engine takes input mid-turn, else open the next turn | as the engine takes them: often only between its own turns                                                                                               |
+| Budget           | checked after every turn; past `tokenBudget` the goal ends `budgetLimited`              | passed to the engine's loop where it takes a budget; otherwise the goal ends `budgetLimited` once the session's totals pass it, which can be a turn late |
+| Usage limits     | a refused turn is `usageLimited`; the node resumes on the same conversation             | as the engine reports it; the node resumes it the same way once it does                                                                                  |
+| Tokens per turn  | the protocol lines and a continuation message each turn                                 | whatever the engine's own continuation costs                                                                                                             |
+| Judgment of done | the agent's own declaration, then the verifier                                          | the engine's own judge or the agent, then the verifier                                                                                                   |
+
+Engine by engine. The run's spend cap (`maxBudgetUsd`) is checked every second against what the
+session has reported spending, so it stops a goal once the engine has reported the spend:
+
+| Engine              | Judges completion                                                                          | Steers                                                                                                      | `tokenBudget`; the run's spend cap                                                                                                                                         | Resume                                                                                                                                           |
+| ------------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Claude Code         | a Stop hook, a separate model, after every turn                                            | written into the running turn                                                                               | clawo's: past it the turn is interrupted                                                                                                                                   | `--resume`; a goal still set gets a short "continue", one that is gone is set again                                                              |
+| Codex (`codex-app`) | the agent, in Codex's loop                                                                 | `turn/steer` into the running turn, else the next turn                                                      | Codex's own (`thread/goal/set`)                                                                                                                                            | `thread/resume`; the goal goes on where it was                                                                                                   |
+| agy                 | the agent: agy re-prompts it in one process until a reply carries `<!-- GOAL_COMPLETE -->` | cut the running process; the conversation goes on with the steer text, the goal still set                   | clawo's, checked against each step's usage as the run streams; a spent one cuts the process. The spend cap reads a process's spend when it ends                            | the goal is set again with a note to continue; a process that reaches its 3-hour cap is continued at once                                        |
+| Grok Build          | grok's skeptic verifiers; the verdict is grok's goal state, read after every process       | cannot reach a running process (`steered: false`); the text goes back to the run's queue when the goal ends | grok's own (`--budget`); the spend cap between processes, not between rounds                                                                                               | `/goal resume`; a reopened conversation takes its status from grok's goal state                                                                  |
+| Cursor              | the model, marking the goal complete (Cursor's `UpdateGoal` tool call)                     | wait for the running process, then open the next one ahead of the continuation                              | both when a process ends: Cursor reports usage once per process. A pause, a cancel or a new objective ends the process at once, and one ended mid-request reports no usage | a continuation on the same chat, where Cursor still holds the goal; a process that ends with the goal unfinished is continued, up to 30 in a row |
+| OpenCode 2          | OpenCode's judge model, after every round (at most 50)                                     | reach the round in flight through the held server, else wait in the conversation for the next round         | clawo's (OpenCode's goal has none), checked every few seconds; a spent one pauses the goal and interrupts the round. The spend cap moves as each message reports its usage | `/goal resume` while the server holds the goal; a new server holds none, so the goal is set again                                                |
 
 The `goal` template wraps this in `goal → verify → repair-gate`. The goal node
 continues on failure, so a goal that ran out of budget is still judged. The
@@ -582,6 +934,22 @@ the 30-minute node default. `maxRepairs` defaults to 1, and `maxNodeVisits` is
 clawo goal "Make the failing tests in tests/ pass; the brief is in GOAL.md" \
   -c "npm test" --check-timeout 20 --token-budget 50000000 --max-repairs 2 --wait
 ```
+
+### Judges
+
+`judge` on a goal node (a goal mode's `judge` too) has judges on other engines decide when the goal is met. Once the
+agent says it is, each judge — a read-only session in the goal's directory, held as a side question's throwaway session
+is — reviews the work against the objective and answers in a structured form. The goal is complete only when every judge
+agrees; otherwise it goes back to work on its thread with their reasons. `true` picks one judge on an engine other than
+the goal's (Codex, then Claude Code, then agy); a list names the engines (`"codex"`, `"claude:opus"`, `"acp:<preset>"`);
+`{ engines, maxRounds?, timeoutMs? }` also sets how many times the judges may send the goal back before the node fails
+(default 3, at most 10) and how long one judge's turn may run (default 20 minutes). A judge that errors fails the node,
+and a resume judges again. What the judges said and spent is on the node's data (`judging`), their spend is the node's,
+and their turns are ledger rows under the run; under a run cap they share what is left evenly, and none runs once it is
+spent. In a run started for a session that denies tools, the judges run with those tools denied: `true` picks the first
+of Codex, Claude Code and agy, other than the goal's engine, that can be held to them (Claude Code), and a judge on an
+engine that cannot (any but Claude Code and Grok), or `true` with none left, fails the node when it starts, before the
+goal runs.
 
 ## The verifier is a terminal barrier
 
@@ -639,11 +1007,19 @@ whatever a later verifier says (`runContractVerdict` on the run record).
 
 ## The run forum
 
-`forum` on a spec gives every agent of the run a shared board of titled posts,
-after the forum in _Test-Time Compute Scales Better with Parallel Agent Teams_
-(arXiv 2611.09798). A fan-out takes it as one flag: `clawo fanout … --forum`,
-`forum` on `fanout_start` and on the `fanout` template of `workflow_start`. It is
-`true`, or a config:
+Every run has a forum: a board of titled posts, after the forum in _Test-Time Compute Scales Better
+with Parallel Agent Teams_ (arXiv 2611.09798). It carries every message between the run's
+participants — its agents, the orchestrator and the user — and it is the run's record of them.
+Each mode decides who is on it, who sees what and when, and what it posts. Decisions never come
+from it: council votes, verifier verdicts, gate approvals, autoloop controls and acceptance, and
+router conditions are read from an agent's own reply or from the kernel. A post may mirror any of
+them, and nothing reads one back, because agents can write the forum.
+
+### Log and exposure
+
+The forum of a run exists whether or not its agents are told about it; the runtime posts its
+messages there either way (the list below). `forum` decides whether the agents are on it: briefed,
+able to run `clawo forum`, and pushed what is addressed to them. It is `true`, `false`, or a config:
 
 ```json
 {
@@ -655,88 +1031,164 @@ after the forum in _Test-Time Compute Scales Better with Parallel Agent Teams_
 }
 ```
 
-- **Who is on it.** Every fan-out agent (by its `name`), and every `agent` and
-  `goal` node (by its `id`), while it works. A fan-out goal agent's child run
-  carries the forum and its name, so a resume puts it back on.
-- **How agents use it.** Each one gets a brief in front of its prompt with the
-  exact commands — `clawo forum post --title "…" --body "…" [--re p00012]`,
-  `list` (who is on the forum and whether each is running, finished or not
-  started, then the titles, with NEW on the unread ones) and `read <id>` — with the Node
-  binary, CLI path, forum directory and its own name filled in, so any engine that
-  can run a shell command uses it and no `clawo` on the `PATH` is needed. The
-  brief sets the norms: post a clear WIN or FAIL with the exact change and what
-  was measured, `ASK @name` for something a teammate has to answer, answer with
-  `--re`, `DONE` when finished, and `list` before each new step. A title starts
-  with its tags (`FAIL: …`, `[ASK] …`), one of `WIN`, `FAIL`, `ASK`, `FIX`, `DONE`
-  and `INFO`; other leading capitals (a room code in `R1 FAIL: …`) are passed over,
-  and a post with none counts as `OTHER`. `@name` addresses an agent when the name
-  is on the forum (`@0.88` in a body addresses nobody); a post id in
-  the text or `--re` refers to another post.
-- **An agent that cannot run the command.** A read-only session (`sandboxMode:
-"read-only"`, or `permissionMode: "plan"`) cannot: on one engine it has no shell, on
-  another its shell writes nothing, and every forum command writes the record. Its brief
-  has no commands; it posts by writing a block in its reply,
-  `<new-forum-post title="FAIL: …" re="p00012">details</new-forum-post>`, which the
-  orchestrator posts under its name as soon as the block is complete (`via: "reply"` on
-  the post). Its brief carries the forum as it stands — the roster, every title, and in
-  full the posts that name it — and pushes and digests hand it whole posts. Any agent
-  may post with a block, so an engine with no shell at all (an ACP agent, a custom CLI)
-  takes part the same way; the brief of an agent that can run the command says so too.
-- **Every engine, any number.** Claude Code, Antigravity, Grok, Cursor and OpenCode
-  agents post, read and answer one another on one forum whether writable, in their
-  `workspace-write` sandbox, or read-only. A team is as large as its spec; a fan-out runs as many agents at once as there are
-  session slots (32 under `clawo serve`, set by `OPENCLAW_SERVE_MAX_SESSIONS`; 5 in the
-  OpenClaw plugin), and an agent that starts later finds the posts that name it in its
-  brief.
-- **What a poster is told.** `post` adds a note when the post has no tag (an
-  untagged ASK or FAIL is not pushed), when a name it addresses is not on the
-  forum, has not started (the post will be in its brief), or has finished — and,
-  when its node is on no loop of the workflow, that it does not run again and
-  nobody will answer as it. Whether a node is on a loop is read from the spec:
-  its `next`, a router's routes and default, and node order.
-- **Score.** With `score.file` (relative to the directory the posting agent works
-  in — its node's `cwd`, not wherever its shell is) or `score.command` (an argv
-  run there, 30 s bound by default), each post carries the agent's current score,
-  parsed as JSON when it is JSON. `score.pick` keeps only the named fields
-  (`"ok"`, `"summary.passed"`). A post keeps at most 2,000 characters of score;
-  `read` shows it as one line of at most 300 after the body, and `list` and a push
-  show 60.
-- **What reaches an agent without reading.** `push: "mentions"` (default): an ASK
-  or FAIL that names it. `"all"`: every post by someone else. `"digest"`: those
-  mentions at once, and the titles of the rest every `digestMs` (default 60 s).
-  `"none"`: nothing; agents read for themselves, as in the paper, whose forum
-  pushes nothing. A push reaches the turn in flight: a goal through its steers,
-  within a second; a Claude Code or `codex-app` session at its next tool round.
-  Every other engine — one process per turn (Codex, Antigravity, Grok, Cursor, OpenCode),
-  an ACP agent, a custom CLI — gets the same posts, in full and once, at the top of
-  its next `clawo forum` command, which its brief has it run before each step; the
-  hub then does not push them again. Pushed text is wrapped as a teammate's post,
-  not an instruction from the user.
-- **Later nodes.** The forum belongs to the run, so the nodes after a fan-out read
-  the same one. An agent that joins is told, in its brief, about the posts that
-  name it and that it has not seen, the ASKs nobody has answered, and the FAILs so
-  far — this is how a FAIL addressed to a fan-out agent that has already finished
-  reaches the node that comes after it. A fan-out node's result lists the ASKs its
-  agents leave unanswered (`data.forum.openAsks`, and a line in its output).
-- **Where it lives.** The agents' CLI reads and writes a spool in the temp
-  directory (`<tmp>/clawo-forum/<runId>/`), the one place outside its workspace
-  every engine's sandbox lets a session write. The orchestrator copies it into
-  `<run>/forum/` every second while the forum has members, and restores the spool
-  from there on resume. A `workspace-write` sandbox lets the command write there on
-  every engine measured; a read-only session posts through its reply instead.
-- **Metrics.** `workflow_forum` with `action: "metrics"`, or `clawo forum metrics
-<runId>`: posts by agent and tag, reads and lists per agent, every ASK with the
-  post that answered it (a later post by someone else that refers to it) and how
-  long that took, the open ASKs, and for every post that names an agent when that
-  agent first had it — pushed into its work, in a digest, in the brief it read when
-  it started (`via: "brief"`, which lists the posts that name it), at the top of its
-  next forum command (`via: "cli"`), or read — and how
-  long after the post. A post the named agent never saw but a later agent did (in
-  its brief, or by reading it) carries `handedTo` — this is how a FAIL addressed to
-  a fan-out agent that had finished reaches the node after it — and is counted in
-  `handedMentions`; `unseenMentions` counts only the posts nobody saw. A push is
-  counted when the post is handed to the turn in flight; the engine takes it in at
-  its next tool round.
+On by default: `council_start` and the `council` template (off, with a warning, when a seat name
+cannot be a forum name), `autoloop_start`, `ultraplan_start`, `ultrareview_start`. Off by default,
+on with `forum`: `fanout_start` (`clawo fanout --forum`), `workflow_start` with any template, a
+spec's top-level `forum`.
+
+### Who is on it
+
+| Member                                 | Name                                                                  |
+| -------------------------------------- | --------------------------------------------------------------------- |
+| An `agent` or `goal` node              | its `forumName`, else its id                                          |
+| A fan-out agent                        | its `name`; a fan-out goal agent's child run carries the forum and it |
+| A fan-out's synthesis pass (read-only) | `synthesis`, or `<node>.synthesis` with more than one                 |
+| A verifier's fixer                     | `<verifier>.fix` (`verify.fix` for the implicit verifier)             |
+| A council seat, for its round          | its name                                                              |
+| An autoloop role                       | `planner`, `coder`, `reviewer`, or `<node>.<role>` beside another one |
+| An ultraplan planner                   | `planner`                                                             |
+| An ultrareview reviewer                | its angle's name; write-only (below)                                  |
+| An UltraApp build seat                 | its name                                                              |
+| A subflow's agents                     | `<subflow>.<member>`, on the parent's forum                           |
+
+Two names are reserved and belong to no agent: `user` (the person or caller who started the run)
+and `orchestrator` (clawo's runtime and the tool caller). An agent cannot post under them, and a
+post can address them (`ASK @user: …`).
+
+### What the runtime posts
+
+| When                                     | Post                                                                | From                      |
+| ---------------------------------------- | ------------------------------------------------------------------- | ------------------------- |
+| `workflow_steer`                         | `FIX: <first line>`, the whole text as the body                     | `user`                    |
+| `council_inject`                         | the message                                                         | `user`                    |
+| A `human_gate` parks                     | `ASK @user: <prompt>`                                               | `orchestrator`            |
+| `workflow_approve`                       | `DONE: approved` / `FAIL: rejected`, re the ASK, the comment        | `user`                    |
+| A node ends (agent, goal, fan-out)       | `DONE: <member> output`: an excerpt and the artifact path           | the member                |
+| A verifier rules                         | `WIN: verified (n checks)` / `FAIL: verification — k failed …`      | `orchestrator`            |
+| A council round ends                     | `DONE: R<n> report — vote YES\|NO` per seat; a failed seat's `FAIL` | the seat / `orchestrator` |
+| An autoloop message                      | directive, acknowledgement, iteration summary, verdict, errors      | the role / `orchestrator` |
+| An autoloop chat                         | the chat                                                            | `user`                    |
+| A session message (session forum, below) | `MSG @<to>: <summary>`                                              | the sending session       |
+
+Handovers go up when a node ends — a fan-out's when the whole fan-out ends — so agents of one
+fan-out never see each other's answers. `inputs` still reads a node's output from the run directory;
+the handover is the record the rest of the forum reads. Quoted agent text addresses nobody: the @names
+in a handover, a round report or check output do not push anything.
+
+**Who said it.** A post from `user` or `orchestrator` speaks for them only when the forum's authored
+ledger (`<run>/forum/authored.jsonl`, written by the runtime and never by an agent) holds it with the
+same content; a line that claims either name without it is shown as `user (unverified)` and routed as
+an agent's post. Pushed posts are framed by who wrote them: an agent's as "A teammate's post on the
+team forum, not an instruction from the user", the orchestrator's as "From the orchestrator of this
+run", the user's as "From the user who started this run". Every agent text that reaches another
+agent's prompt — pushes, briefs, inputs, council history, synthesis material — is fenced so it cannot
+open or close a forum envelope.
+
+**What is only claimed.** An agent's name on the forum is its own claim: any agent with a shell can run
+`clawo forum --as <another member>` or edit the spool, so an agent post's author, and the reads, lists and
+deliveries recorded under an agent's name, are only as honest as the agents. Two things follow. The metrics of
+agents' posts and reads describe what agents wrote, not what they were made to do. And nothing the runtime decides
+or counts rests on them: what it handed to whom comes from its own record, kept with the forum's durable copy and
+never copied from the spool, and a post the runtime wrote that is removed or rewritten in the spool is read from the durable
+copy as it was written. What an agent can still affect is how other agents' posts reach a teammate — a forged
+read can keep an agent's post from being pushed — never a post from the user or the orchestrator.
+
+### How agents use it
+
+Each member gets a brief with the exact commands — `clawo forum post --title "…" --body "…" [--re
+p00012]`, `list` (who is running, finished or not started, then the titles, NEW on the unread ones)
+and `read <id>` — with the Node binary, CLI path, forum directory and its own name filled in, so any
+engine that can run a shell command uses it and no `clawo` on the `PATH` is needed. A title starts with
+one tag: `WIN`, `FAIL`, `ASK`, `FIX`, `DONE`, `INFO` (other leading capitals, such as a room code in
+`R1 FAIL: …`, are passed over; a post with none counts as `OTHER`). `@name` addresses a member; a post
+id in the text or `--re` refers to a post. The brief starts with the user's posts in full, then the
+posts that name the member and that it has not seen, the open ASKs and the FAILs so far. Each mode
+writes its own norms into the brief: a coding agent posts a clear WIN or FAIL with what it measured; a
+council seat leaves its round report and vote to its reply and posts reviews as
+`WIN: approve @seat …` / `FAIL @seat: request changes …`; a reviewer posts each finding as
+`FAIL: <file>:<line> …`; a planner asks `ASK @user: …`.
+
+- **No shell, or read-only.** A read-only session (`sandboxMode: "read-only"`, or
+  `permissionMode: "plan"`) cannot run the command: every command writes the record. It posts by
+  writing `<new-forum-post title="FAIL: …" re="p00012">details</new-forum-post>` in its reply, which the
+  orchestrator posts under its name as soon as the block is complete (`via: "reply"`); its brief carries
+  the forum as it stands, and pushes hand it whole posts. Any agent may post this way, so an ACP agent
+  or a custom CLI with no shell takes part too.
+- **Write-only members.** Ultrareview reviewers and the autoloop Reviewer post and see nothing of their
+  teammates — no listing, no pushes of agent posts — so each works independently. They still get what
+  the user or the orchestrator addresses to them.
+- **What a poster is told.** `post` adds a note when the post has no tag, or when a name it addresses
+  is not on the forum, has not started (the post will be in its brief) or has finished — and, when its
+  node is on no loop of the workflow, that nobody will answer as it.
+
+### What reaches an agent without reading
+
+`push: "mentions"` (default): an ASK or FAIL that names it. `"all"`: every post by someone else.
+`"digest"`: those mentions at once, and the titles of the rest every `digestMs` (default 60 s).
+`"none"`: nothing; agents read for themselves, as in the paper. Whatever the setting, a post from the
+user or the orchestrator reaches the members it names, or every member when it names none, and a post
+addressed to a member explicitly reaches it.
+
+A push reaches the turn in flight: a Claude Code or `codex-app` session at its next tool round, a goal
+through its steers. Every other engine — one process per turn (Codex, Antigravity, Grok, Cursor,
+OpenCode), an ACP agent, a custom CLI — gets the same posts, in full and once, at the top of its next
+`clawo forum` command; the hub then does not push them again. Autoloop roles and council seats also
+get what was addressed to them with their next turn's prompt. A post counts as delivered only once it
+is in a turn.
+
+**Steers.** A steer is the user's post, so every running member that can take it mid-turn has it at
+once. The kernel's queue keeps its own rule and its restart accounting: the next agent or goal node to
+start takes the unconsumed steers, a council's next round and a running autoloop's roles take them, and
+a node that took steers it could not hand over gives them back for the next one.
+
+### Visibility and direct messages
+
+A post can be addressed to its recipients only (`visibility: "to"`): nobody else sees it in a listing,
+a read, a brief or an inbox. Plain sessions use this: each server process has one forum with no run,
+`fm-sessions-<pid>-<start>`, made by the first `session_send_to`, whose members are its plain sessions.
+A message is a post addressed to its recipient, delivered as before — an idle session gets a new turn,
+a busy Claude Code or `codex-app` session gets it mid-turn, any other waits unread for
+`session_deliver_inbox` — in the `<cross-session-message>` envelope, which says how to answer: a
+`<new-forum-post re="p…">` block in the reply goes back to the sender as a message. Sessions a run
+started belong to that run: broadcasts and `team_list` leave them out, `session_send_to` refuses them
+(post to the run's forum instead), and Claude Code sessions a mode started refuse native peer messages
+unless the mode says otherwise.
+
+### Where it lives
+
+The agents' CLI reads and writes a spool in the temp directory (`<tmp>/clawo-forum/<runId>/`, mode
+0700, files 0600; `<tmp>/clawo-forum-<uid>/` when the shared root is not this user's), the one place
+outside its workspace every engine's sandbox lets a session write. The runtime's own posts are in
+`<run>/forum/` before the call that made them returns; agents' posts are copied there within a second while the
+forum has members. When a run ends its spool is copied in and removed; a resume or a later post puts it
+back from the store. Spools of finished or deleted runs, and session forums untouched for a week, are
+removed when a server starts. Session forums are stored under `~/.claw-orchestrator/forums/<id>/`. Deleting a run
+removes its spool, so a run that reuses the id starts on an empty forum. A post or a join waits at most a second
+for the forum's lock: a lock no live process holds is broken, and one a live process keeps holding makes the call
+fail with `The forum is busy`.
+
+**Score.** With `score.file` (relative to the directory the posting agent works in — its node's `cwd`)
+or `score.command` (an argv run there, 30 s bound by default), each agent post carries the agent's
+current score, parsed as JSON when it is JSON; `score.pick` keeps only the named fields
+(`"ok"`, `"summary.passed"`). A post keeps at most 2,000 characters of score; `read` shows one line of
+at most 300, `list` and a push show 60.
+
+### Reading it from outside
+
+- `workflow_forum` — `list`, `read`, `metrics` on any run or session forum (`fm-…`), and `post` to a
+  run (`author`: `orchestrator` by default, or `user`; `re`, `to`). A post returns its notes; a listed
+  post carries its `authority`.
+- `clawo forum show <id>` and `clawo forum metrics <id>`.
+- The dashboard's Forum pane on the Runs, Council and Autoloop views: posts live, with who each speaks
+  for, and a box to post as the user. `/workflow/<id>/events` sends each new post as `forum_post`
+  (`/autoloop/<id>/events` too).
+
+**Metrics** count the agents' own posts (by agent and tag), their reads and lists, every ASK with the
+post that answered it and how long that took, the open ASKs, and for every post that names an agent
+when it first had it — pushed, in a digest, in its brief, at the top of its next forum command, with a
+turn, or read — and how long after the post. A post the named agent never saw but a later agent did
+carries `handedTo` and counts in `handedMentions`; `unseenMentions` counts the posts nobody saw. The
+runtime's posts are counted apart, under `runtime` (by `via` and by author).
 
 ## Isolation and spend
 
@@ -759,7 +1211,9 @@ with a commit is refused at start.
 **`maxBudgetUsd`** (top level; `--max-budget <usd>` on `solve`, `goal` and `fanout`) caps the whole run's
 spend. Before each node the kernel compares what the run has spent with the cap and fails the run when it is
 reached (a verifier still runs, to say what state the run left); each node's sessions get what is left as their
-own cap, a fan-out's and council's agents too, and a goal stops, paused, once it has spent it.
+own cap, a council's agents too; a fan-out's agents and a map's items, which run at once, each get an even share
+of it (a fan-out's goal agent runs its child run under its share), a
+verifier's fix rounds stop once it is spent, and a goal stops, paused, once it has spent it.
 
 ## Control
 
@@ -788,13 +1242,34 @@ run's `workflow_list` entry), then sends each kernel event as a `workflow-event`
 Cancel and steer reach a run only while it executes in this process. Answering a
 gate does not need that: a run parked by a process that has since exited is
 resumed with the answer attached. `POST /workflow/<id>/approve` takes
-`{ approved: true | false }`; a body without a boolean `approved` gets 400. On the CLI, `reject`, `false` or `no`
-as the last argument of `clawo workflow approve` rejects; anything else approves.
+`{ approved: true | false, comment? }`; a body without a boolean `approved` gets 400. On the CLI, `reject`, `false` or `no`
+as the last argument of `clawo workflow approve` rejects; anything else approves, and `--comment <text>` adds a comment.
 
-In a running `goal` node, steer text goes into the current turn (`turn/steer`).
-Otherwise, steer text is **prepended** to the next agent node's prompt: an instruction that
-arrives while the previous node was running is a correction, and corrections
-belong before the task.
+A gate asks on the run's forum: the orchestrator posts `ASK @user: <first line of
+the prompt>`, with the whole prompt as its body (once; a gate run again while its
+question is open does not ask twice). The answer is posted there as the user's —
+`DONE: approved` or `FAIL: rejected`, answering that ASK — with the comment as its
+body, and a comment is queued as a steer as well, so the next agent hears it
+whether or not the run's agents are on a forum. Only `workflow_approve` answers a
+gate; nothing reads an answer from a post.
+
+Steer text is posted on the run's forum as the user's (`FIX: <first line>`, the
+whole text as its body): agents running on a run with a forum get it pushed at
+once, framed as the user's. It is also queued: in a running `goal` node it goes
+into the current turn (`turn/steer`); otherwise it is **prepended** to the next
+agent or goal node's prompt — an instruction that arrives while the previous node
+was running is a correction, and corrections belong before the task. A node whose
+forum brief already shows the steer's post whole does not get it a second time.
+A fan-out does not take steers; they wait for the node after it.
+
+The runtime writes to every run's forum, whether or not its agents are told about
+it: the steers, each agent and goal node's output when the node succeeds and each
+fan-out answer and synthesis when the fan-out ends (`DONE: <agent> output`, the
+excerpt `inputs` reads), the gate's question and answer, and the verifier's
+verdict (`WIN: verified (<n> checks)`, or `FAIL: verification — <k> required
+checks failed (<ids>)` with the failing checks). `workflow_forum` lists, reads and
+measures it for any run. The verdict post is a mirror: the outcome comes from the
+verifier node alone.
 
 ## Limits worth knowing
 
@@ -802,9 +1277,14 @@ belong before the task.
   in-flight agent turn is owned by the session layer and finishes on its own
   schedule; the kernel does not pretend to kill it. The abandoned attempt keeps
   running, so agent nodes name their session per attempt
-  (`<runId>-<nodeId>-a<n>`, unless `sessionName` pins one), and a verifier names
-  its fixer sessions per visit and attempt (`<runId>-<nodeId>-v<visit>a<n>-fix-<round>`)
-  — otherwise the dying attempt's teardown would stop the retry's session. A
+  (`<runId>-<nodeId>-a<n>`, unless `sessionName` pins one), a verifier names
+  its fixer sessions per visit and attempt (`<runId>-<nodeId>-v<visit>a<n>-fix-<round>`),
+  and a fan-out its agents' and synthesis sessions
+  (`<runId>-<nodeId>-v<visit>a<n>-<agent>`, `fanout_start`'s included, whose node is
+  `main`) — otherwise the dying attempt's teardown would stop the retry's session.
+  A fan-out's and a map's worktree agents get worktrees and branches per attempt too
+  ([Worktree agents](#worktree-agents-and-picking-a-winner), [Map nodes](#map-nodes)).
+  A step never takes over a session of the same name that is already running. A
   `goal` node is the exception: it watches its signal, so a timeout interrupts its
   turn. A node that writes to a fixed path outside the run directory can still race
   its own retry; scope such writes per attempt.

@@ -14,6 +14,14 @@
  *     conversation continuity (Codex 0.119+). With `forkSession`, the first
  *     send runs `codex exec fork <resumeSessionId>` instead and the session
  *     continues the new thread.
+ *
+ * What `codex exec` cannot do — compact, review or sample the thread, revert
+ * turns, list skills or read the rate limits — runs through a short-lived
+ * `codex app-server` that loads the same thread (`codex-app-client.ts`); the
+ * next `codex exec resume` reads what it left in the rollout. Sub-agents are
+ * threads of their own whose usage `--json` leaves out; it is read from their
+ * rollouts after each turn. A thread the session takes up (`resumeSessionId`,
+ * a fork's source) is billed from what its rollouts held when it started.
  */
 
 import { engineTmpDir, killEngineTree, spawnEngine } from './engine-spawn.js';
@@ -26,22 +34,66 @@ import {
   fstatSync,
   readSync,
   closeSync,
+  statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve as resolvePath } from 'node:path';
 
 import type {
+  AsideOutcome,
+  CommandOutcome,
+  CompactOutcome,
+  ContextBreakdown,
+  CostBreakdown,
   EffortLevel,
+  EngineCommand,
   GeneratedImage,
+  RewindOutcome,
+  RewindTarget,
   SessionConfig,
   SessionSendOptions,
+  StreamCallbacks,
   StreamEvent,
   TurnResult,
 } from './types.js';
-import { SESSION_EVENT } from './constants.js';
+import { AUX_TIMEOUT_MS, SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
+import type { NativeModes } from './modes.js';
 import { sanitizeSecrets } from './sanitize.js';
+import { withPlanInstruction } from './capability-fallbacks.js';
 import { codexConfigArgs, codexFeatureArgs } from './codex-config.js';
+import { McpSecretFiles, codexMcp, refuseConfiguredMcpNames } from './mcp-servers.js';
+import { CodexAppClient } from './codex-app-client.js';
+import {
+  CODEX_INIT_PROMPT,
+  codexBuiltinCommands,
+  codexCommandNeedsThread,
+  codexCommandReadsStoredThread,
+  codexReviewTarget,
+  codexSandboxPolicy,
+  codexSkillCommands,
+  codexTurnCommand,
+  latestCodexTurnId,
+  listCodexSkills,
+  revertCodexTurns,
+  runCodexInfoCommand,
+  unknownCodexCommand,
+  type CodexSkill,
+} from './codex-commands.js';
+import {
+  CodexRolloutTail,
+  codexCostParts,
+  codexSessionsRoot,
+  codexTotalsSince,
+  findCodexRollout,
+  lastTotals,
+  readFileSlice,
+  reviewRolloutUsage,
+  rolloutTotals,
+  subAgentTurnsStopped,
+  subAgentThreadIds,
+  type CodexTokenTotals,
+} from './codex-rollout.js';
 
 // ─── Codex JSON event shapes (subset we consume) ────────────────────────────
 //
@@ -135,7 +187,113 @@ export function codexReasoningEffort(effort: EffortLevel | undefined): string | 
 
 // ─── PersistentCodexSession ─────────────────────────────────────────────────
 
+/** How long a compaction, review or shell command on the short-lived app-server may take. */
+const THREAD_JOB_TIMEOUT_MS = 600_000;
+/** How long the skills list is reused. */
+const SKILLS_CACHE_MS = 60_000;
+
+const ZERO: CodexTokenTotals = { input: 0, cached: 0, output: 0 };
+
+/**
+ * A job on a short-lived app-server that works on a thread (a review, a
+ * compaction, a side question, a rewind, `/inject`, `/shell`), held by the
+ * session while it runs: its server is what `pid`, `interruptRun` and `stop`
+ * reach, and a review's reviewer is what `liveSpend` reads.
+ */
+interface ThreadJob {
+  /** The server, once it is open. */
+  client?: CodexAppClient;
+  /** Interrupted or stopped: the server is closed, and one still opening does no work. */
+  stopped: boolean;
+  /** The thread the job works on. */
+  threadId?: string;
+  /** When the review the job runs began: its reviewer's rollout is read from then. */
+  reviewSince?: number;
+}
+
+/**
+ * The approval policy every `codex exec` run of clawo's states (`exec`, `exec resume`, `exec fork`,
+ * `exec review`): none of them can answer an approval request. A local `-c` override also becomes
+ * the thread's saved policy, so a thread clawo resumes keeps it.
+ */
+export const CODEX_EXEC_NO_APPROVALS: readonly string[] = ['-c', 'approval_policy="never"'];
+
+/**
+ * The modes Codex runs itself (`src/modes.ts`): a review is the app-server's
+ * `review/start` (the `review` command), a reviewer agent of its own over the
+ * change, which only reads; the task goes in as its instructions. Its review
+ * turns were measured on 0.172.0.
+ */
+/**
+ * What a Codex teamwork turn is told: `ultra` lets Codex delegate to sub-agents of its own
+ * (spawn_agent, wait_agent), and the instruction makes it, and keeps the turn open until they are
+ * done — a `codex exec` process ends with its root turn, and running sub-agents with it.
+ */
+const CODEX_TEAMWORK_INSTRUCTION =
+  'Work on this as a team lead. Split the task into independent parts and give each to a sub-agent with ' +
+  'spawn_agent{slots}; keep calling wait_agent until every sub-agent has finished, then integrate and check ' +
+  'their work yourself. All agents share this directory, so give each sub-agent files of its own. Do not end ' +
+  'your turn while a sub-agent is still running: they stop when your turn ends.';
+
+/** What a Codex boost turn is told: do the work, then rounds of a sub-agent reviewing and improving it. */
+const CODEX_BOOST_INSTRUCTION =
+  'Do the task yourself first. Then, for {rounds}, spawn one sub-agent with spawn_agent to review your work ' +
+  'critically and improve it, and wait_agent for it before the next round. Finish with the final result, ' +
+  'checked. Do not end your turn while a sub-agent is still running: they stop when your turn ends.';
+
+export const CODEX_NATIVE_MODES: NativeModes = {
+  teamwork: {
+    effort: 'ultra',
+    instruction: CODEX_TEAMWORK_INSTRUCTION,
+    completes: 'turn',
+    // Sub-agents run in the parent's sandbox: a read-only turn's cannot write (measured).
+    readOnlyOk: true,
+    verified: true,
+    note: 'effort ultra: Codex delegates to sub-agents of its own (spawn_agent, wait_agent); measured on 0.177.1, exec and app-server',
+  },
+  boost: {
+    effort: 'ultra',
+    instruction: CODEX_BOOST_INSTRUCTION,
+    completes: 'turn',
+    readOnlyOk: true,
+    verified: true,
+    note: 'effort ultra: a sub-agent of Codex reviews and improves the work, round by round; measured on 0.177.1',
+  },
+  review: {
+    command: 'review',
+    rpc: 'review',
+    completes: 'turn',
+    readOnlyOk: true,
+    verified: true,
+    note: 'review/start; its review turns measured on 0.172.0, as a mode on 0.175.0',
+  },
+};
+
 export class PersistentCodexSession extends BaseOneShotSession {
+  /** Commands are app-server RPCs, run on a short-lived app-server: slash text reaches the model as text. */
+  readonly commandStyle = 'rpc' as const;
+  /** Each turn is its own process, so `--model` can be this turn's alone. */
+  readonly perSendModel = true;
+  /** The session's MCP server secrets, kept off the command line; removed at stop. */
+  private readonly _mcpSecrets = new McpSecretFiles();
+  /** The variables a turn's process needs for the session's MCP servers. */
+  private _mcpEnv: Record<string, string> = {};
+  /** `--output-schema`: the last message is the schema-shaped JSON. */
+  readonly nativeJsonSchema = true;
+  /** `codex exec fork <thread>` on the first send. */
+  readonly forksConversation = true;
+  /** `thread/revert` drops turns; the files stay as they are. */
+  readonly rewindTargets = ['turns'] as const;
+  readonly readOnlyMode = 'Codex sandbox (--sandbox read-only)';
+  /** Its review, unless the session is ephemeral (`noSessionPersistence`), which refuses one. */
+  get nativeModes(): NativeModes {
+    return this.options.noSessionPersistence ? {} : CODEX_NATIVE_MODES;
+  }
+  readonly mediaGeneration = {
+    images:
+      "Codex's built-in image generation (the image_generation feature, on by default; the $imagegen skill); an animated GIF with codexFeatures enable image_generation_animation (under development)",
+  } as const;
+
   /**
    * Captured from the first `thread.started` event. Each subsequent send()
    * issues `codex exec resume <id>` so the model sees prior turns.
@@ -180,21 +338,24 @@ export class PersistentCodexSession extends BaseOneShotSession {
    */
   private _prevCumulativeIn?: number;
 
-  /**
-   * The thread's cumulative usage before this session's first turn, for a resumed or forked
-   * thread (read from the rollout). `turn.completed` reports the whole thread, so the session's
-   * stats are those totals minus this baseline: otherwise a new session resuming a long thread
-   * bills every earlier turn again as its own.
-   */
-  private _usageBaseline?: { in: number; cached: number; out: number };
   /** Started on an existing thread (resume or fork): its first turn's totals include earlier turns. */
   private _resumedThread = false;
+  /** A resumed or forked thread with no rollout to read: its totals include earlier turns, so its turns are estimates. */
+  private _priorUnknown = false;
 
   /** Guards the rollout lookup so it runs at most once per session. */
   private _rolloutRead = false;
 
   /** This thread's rollout file, once found. */
   private _rolloutPath?: string;
+  /** The rollout `liveSpend` found for a thread whose first turn is still running (`_rolloutPath` is set after it). */
+  private _liveRolloutPath?: { threadId: string; path: string };
+  /**
+   * Where the turn now running began, for `liveSpend`: the thread's rollout and
+   * its size then, and the main thread's total then (read from the rollout on
+   * a thread this session took up already, once a reading needs it).
+   */
+  private _liveStart?: { file?: string; size: number; main?: CodexTokenTotals };
 
   /**
    * The model codex reports it ran, from the rollout's `turn_context`. With no
@@ -202,6 +363,39 @@ export class PersistentCodexSession extends BaseOneShotSession {
    * pricing that session at this wrapper's default misstates its cost.
    */
   private _codexModel?: string;
+
+  /** The main thread's cumulative usage as the last `turn.completed` gave it. */
+  private _mainTotals: CodexTokenTotals = { ...ZERO };
+  /** Sub-agent threads this thread started, and the usage each one's rollout last recorded. */
+  private _subAgents = new Map<string, { totals: CodexTokenTotals; model?: string }>();
+  /** How far the main rollout has been read for sub-agent ids. */
+  private _rolloutScanOffset = 0;
+  /** The rollouts `liveSpend` and the sub-agent reads read, each from where the last reading stopped. */
+  private readonly _rolloutTail = new CodexRolloutTail();
+  /** Usage no `turn.completed` reports: side questions, reviewers. */
+  private _extraTotals: CodexTokenTotals = { ...ZERO };
+  /** What has been priced so far, per bucket (`main`, a sub-agent's thread id). */
+  private _priced = new Map<string, CodexTokenTotals>();
+  /**
+   * What each bucket had already used when this session took the thread up (a
+   * resumed thread, or the source a fork carries on from, and the sub-agents it
+   * had started): not this session's spend or tokens (`_seedPriorUsage`).
+   */
+  private _priorTotals = new Map<string, CodexTokenTotals>();
+  /** Set once `_seedPriorUsage` has run. */
+  private _priorSeeded = false;
+  /** Spend so far, each report priced at the model it ran on. */
+  private _costParts = { input: 0, cached: 0, output: 0 };
+  /** The model of the turn in flight when it was given per send. */
+  private _turnModel?: string;
+  /** The last request's prompt, for `contextBreakdown`. */
+  private _contextTokens = 0;
+  /** `skills/list`, reused for a minute. */
+  private _skills?: { at: number; skills: CodexSkill[] };
+  /** The thread job running now (`_runJob`). */
+  private _job?: ThreadJob;
+  /** Every short-lived app-server the session has open: `stop()` closes them. */
+  private readonly _appClients = new Set<CodexAppClient>();
 
   constructor(config: SessionConfig, codexBin?: string) {
     super(config, codexBin || process.env.CODEX_BIN || 'codex', {
@@ -228,11 +422,76 @@ export class PersistentCodexSession extends BaseOneShotSession {
     return this.codexThreadId;
   }
 
-  /** Refuses a `codexConfig` or `codexFeatures` codex would not take before any turn runs. */
+  /**
+   * Refuses a `codexConfig`, `codexFeatures` or `turnCommand` codex would not
+   * take, and an MCP server named like one of Codex's own configuration, before
+   * any turn runs.
+   */
   override async start(): Promise<this> {
     codexConfigArgs(this.options.codexConfig);
     codexFeatureArgs(this.options.codexFeatures);
+    codexTurnCommand(this.options.turnCommand);
+    await refuseConfiguredMcpNames('codex', this.options.mcpServers, {
+      bin: this.engineBin,
+      cwd: this.options.cwd,
+      launcher: this.options.launcher,
+      codexProfile: this.options.codexProfile,
+    });
+    this._seedPriorUsage();
     return super.start();
+  }
+
+  /**
+   * The usage the thread this session takes up had before it: a resumed
+   * thread's, or the source a fork carries on from, and that of every sub-agent
+   * it had started, read from their rollouts. `turn.completed` reports the
+   * thread's cumulative usage, its history included, and a sub-agent's rollout
+   * holds its whole total, so each is the baseline its first reading is priced
+   * from: the session bills its own turns only. Runs once, before any turn;
+   * best effort, so an unreadable rollout leaves the first report counted whole.
+   */
+  private _seedPriorUsage(): void {
+    if (this._priorSeeded) return;
+    this._priorSeeded = true;
+    const threadId = this.codexThreadId ?? this._forkSourceId;
+    if (!threadId) return;
+    this._priorUnknown = this._resumedThread;
+    try {
+      const file = findCodexRollout(threadId);
+      if (!file) return;
+      const { text } = readFileSlice(file, {});
+      const main = lastTotals(text);
+      if (main) {
+        this._priorUnknown = false;
+        this._priorTotals.set('main', main);
+        this._priced.set('main', { ...main });
+        this._mainTotals = { ...main };
+      }
+      for (const u of this._rolloutTail.subAgentUsage(subAgentThreadIds(text), codexSessionsRoot())) {
+        this._priorTotals.set(u.threadId, u.totals);
+        this._priced.set(u.threadId, { ...u.totals });
+        // Kept, so a sub-agent this session's turns take up again bills what it adds.
+        this._subAgents.set(u.threadId, { totals: u.totals, model: u.model });
+      }
+      // A resumed thread goes on in the same rollout: what is in it now names no sub-agent of this session's.
+      // A fork goes on in a rollout of its own, read from its start.
+      if (this.codexThreadId) {
+        const cut = text.lastIndexOf('\n');
+        if (cut >= 0) this._rolloutScanOffset = Buffer.byteLength(text.slice(0, cut + 1));
+      }
+    } catch {
+      // Best effort: the first report is then counted whole.
+    }
+  }
+
+  /**
+   * The message under the session's `turnCommand`: plan mode as the planning
+   * prefix (`codex exec` has no plan mode), a skill as Codex's `$name` mention.
+   */
+  applyTurnCommand(_command: string, message: string): string {
+    const tc = codexTurnCommand(this.options.turnCommand);
+    if (!tc) return message;
+    return 'plan' in tc ? withPlanInstruction(message) : `$${tc.skill} ${message}`;
   }
 
   protected override _continuesConversation(): boolean {
@@ -270,8 +529,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
     if (this._rolloutRead || !threadId) return;
     this._rolloutRead = true;
     try {
-      const root = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'sessions');
-      const match = this._findRolloutFile(root, `-${threadId}.jsonl`);
+      const match = findCodexRollout(threadId);
       if (!match) return;
       this._rolloutPath = match;
 
@@ -316,11 +574,6 @@ export class PersistentCodexSession extends BaseOneShotSession {
           const seed = t?.input_tokens;
           if (typeof seed === 'number') {
             this._prevCumulativeIn = seed;
-            this._usageBaseline = {
-              in: seed,
-              cached: t?.cached_input_tokens ?? 0,
-              out: (t?.output_tokens ?? 0) + (t?.reasoning_output_tokens ?? 0),
-            };
           }
         }
       }
@@ -433,34 +686,6 @@ export class PersistentCodexSession extends BaseOneShotSession {
   }
 
   /**
-   * Locate a thread's rollout under `sessions/<year>/<month>/<day>/`.
-   *
-   * Walks newest-first and stops at the first hit, so the usual case — a thread
-   * from today — costs a handful of small readdirs. A recursive listing would
-   * instead materialize every rollout the user has ever recorded, which for a
-   * long-lived fleet is tens of thousands of paths to find one file.
-   */
-  private _findRolloutFile(root: string, suffix: string): string | undefined {
-    const newestFirst = (dir: string): string[] =>
-      readdirSync(dir, { withFileTypes: true })
-        .filter((e) => e.isDirectory())
-        .map((e) => e.name)
-        .sort()
-        .reverse();
-
-    for (const year of newestFirst(root)) {
-      for (const month of newestFirst(join(root, year))) {
-        for (const day of newestFirst(join(root, year, month))) {
-          const dir = join(root, year, month, day);
-          const hit = readdirSync(dir).find((f) => f.endsWith(suffix));
-          if (hit) return join(dir, hit);
-        }
-      }
-    }
-    return undefined;
-  }
-
-  /**
    * Build the Codex spawn args for this turn.
    *
    * First turn:    `codex exec --sandbox W --skip-git-repo-check --json -C cwd … -`
@@ -470,7 +695,11 @@ export class PersistentCodexSession extends BaseOneShotSession {
    * The prompt is always on stdin (`-`); `lastMessagePath` is where codex
    * writes the turn's final message.
    */
-  private _buildArgs(images: readonly string[] | undefined, lastMessagePath: string): string[] {
+  private _buildArgs(
+    images: readonly string[] | undefined,
+    lastMessagePath: string,
+    turn: { model?: string; effort?: EffortLevel } = {},
+  ): string[] {
     const args: string[] = ['exec'];
     const isResume = !!this.codexThreadId;
     const isFork = !isResume && !!this._forkSourceId;
@@ -504,22 +733,31 @@ export class PersistentCodexSession extends BaseOneShotSession {
       args.push(...(review ? ['--approve-for-me'] : ['--sandbox', sandbox]), '--skip-git-repo-check', '--json');
       if (this.options.cwd) args.push('-C', this.options.cwd);
     }
-    // codex 0.174 no longer forces approval: never in exec, and on-request cancels every MCP call
-    // that is not read-only. A session that bypasses permissions with no sandbox asks nothing, MCP
-    // calls included; a sandboxed one keeps codex's own policy.
-    if (this.options.permissionMode === 'bypassPermissions' && sandbox === 'danger-full-access') {
-      args.push('-c', 'approval_policy="never"');
-    }
+    // Nothing here can answer an approval request, so none may be asked. Up to
+    // 0.172 `codex exec` forced `never` itself; from 0.174 it takes the user's
+    // configured policy and reviewer (a resumed or forked thread its saved ones).
+    // Measured on 0.174.0: with `on-request` and `approvals_reviewer =
+    // "auto_review"` in the user's config, a read-only session asked for
+    // escalation, was approved and wrote a file; with the defaults it asked and
+    // was refused, a wasted step. Stated on every turn, like the sandbox.
+    // Not on a review ("Approve for me") turn: its reviewer answers the requests.
+    if (!review) args.push(...CODEX_EXEC_NO_APPROVALS);
     // Structured output: Codex 0.132+ accepts `--output-schema <FILE>` on both
     // `exec` and `exec resume`, enforcing the model's final response shape.
     // The engine-agnostic `jsonSchema` config is inline; Codex needs a path.
     const schemaPath = this._ensureSchemaFile();
     if (schemaPath) args.push('--output-schema', schemaPath);
-    if (this.options.model) args.push('--model', this.options.model);
-    args.push(...this._reasoningEffortArgs());
+    // A model or effort given for this send only: the next process goes back to the session's.
+    const model = turn.model ?? this.options.model;
+    if (model) args.push('--model', model);
+    args.push(...this._reasoningEffortArgs(turn.effort));
     // The caller's config overrides and feature switches, on every turn: like
     // the sandbox, nothing says a resumed thread keeps them. Keys the wrapper
-    // sets itself were refused in start().
+    // sets itself were refused in start(). The session's MCP servers go first,
+    // so a caller's own `mcp_servers.*` override wins over them.
+    const mcp = codexMcp(this.options.mcpServers, sandbox === 'read-only', this._mcpSecrets);
+    args.push(...mcp.args);
+    this._mcpEnv = mcp.env;
     args.push(...codexConfigArgs(this.options.codexConfig));
     args.push(...codexFeatureArgs(this.options.codexFeatures));
     // `--profile` is rejected by `codex exec resume` and `fork` (like
@@ -563,8 +801,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
    * (`-c model_reasoning_effort=<level>`), which both `exec` and `exec resume`
    * accept.
    */
-  private _reasoningEffortArgs(): string[] {
-    const e = codexReasoningEffort(this.options.effort);
+  private _reasoningEffortArgs(effort?: EffortLevel): string[] {
+    const e = codexReasoningEffort(effort ?? this.options.effort);
     return e ? ['-c', `model_reasoning_effort=${e}`] : [];
   }
 
@@ -604,14 +842,20 @@ export class PersistentCodexSession extends BaseOneShotSession {
     // cumulative total as of the *previous* turn, and this turn is about to
     // append its own to the same file.
     this._readRollout();
+    this._liveStart = this._turnStart();
     const rolloutMark = this._rolloutMark();
     const imagesBefore = this._generatedImages();
+    // The sub-agents' totals before the turn: what the turn's own sub-agents spent is reported apart.
+    const subAgentsBefore = new Map([...this._subAgents].map(([id, sub]) => [id, { ...sub.totals }]));
     const lastMessagePath = join(
       engineTmpDir(),
       `claw-codex-last-${this.sessionId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`,
     );
-    const args = this._buildArgs(options.images, lastMessagePath);
-    const timeout = options.timeout || 300_000;
+    // SessionManager asks for a plan in the message itself (codex exec has no plan mode); a direct caller passes `plan`.
+    if (options.plan) message = withPlanInstruction(message);
+    this._turnModel = options.model;
+    const args = this._buildArgs(options.images, lastMessagePath, { model: options.model, effort: options.effort });
+    const timeout = options.timeout || TURN_TIMEOUT_MS;
 
     /** The final message codex wrote, if it wrote one; the file is removed either way. */
     const takeLastMessage = (): string | undefined => {
@@ -642,7 +886,7 @@ export class PersistentCodexSession extends BaseOneShotSession {
       const proc = spawnEngine(this.engineBin, args, {
         launcher: this.options.launcher,
         cwd: this.options.cwd,
-        env: { ...process.env },
+        env: { ...process.env, ...this._mcpEnv },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       this.currentProc = proc;
@@ -792,6 +1036,43 @@ export class PersistentCodexSession extends BaseOneShotSession {
         this.emit(SESSION_EVENT.LOG, `[codex-stderr] ${sanitized}`);
       });
 
+      /** What the turn spent, its sub-agents' included, added to the session's. */
+      const account = (): void => {
+        // Real usage from `turn.completed`. Falls back to zero rather than
+        // estimated tokens — better to have an honest "0" than a guess that
+        // misleads cost reporting.
+        //
+        // These are thread-cumulative, so they are *assigned*, not accumulated.
+        // Adding them summed a running total of running totals: with a constant
+        // per-turn prompt P, N turns reported P*N*(N+1)/2 against a true P*N —
+        // an (N+1)/2 overstatement that grew without bound (measured at 3.6x on
+        // a seven-turn session). The codex app-server sibling has always
+        // assigned; this brings `codex exec` in line with it.
+        if (lastUsage) {
+          const cumulativeIn = lastUsage.input_tokens ?? 0;
+          this._noteContext(cumulativeIn - (this._prevCumulativeIn ?? 0));
+          this._prevCumulativeIn = cumulativeIn;
+          this._mainTotals = {
+            input: cumulativeIn,
+            cached: lastUsage.cached_input_tokens ?? 0,
+            output: (lastUsage.output_tokens ?? 0) + (lastUsage.reasoning_output_tokens ?? 0),
+          };
+        } else {
+          // Ended with no `turn.completed` (interrupted, stopped at a spend cap,
+          // timed out, failed): what it spent is what its rollout recorded.
+          this._mainTotalsFromRollout();
+        }
+        // No rollout to take the thread's earlier turns off: the totals stand, marked as an estimate.
+        if (this._priorUnknown) this._markTurnEstimated();
+        // A fresh session has no rollout to read until its first turn has
+        // created one; retry now that the thread id is known. Read before the
+        // turn is priced, so its first turn bills at the model codex ran.
+        this._readRollout();
+        this._updateCost();
+        // The sub-agents' usage, which `turn.completed` leaves out.
+        this._readSubAgents();
+      };
+
       proc.on('close', (code) => {
         clearTimeout(timer);
         this.currentProc = null;
@@ -799,6 +1080,8 @@ export class PersistentCodexSession extends BaseOneShotSession {
         if (settled) {
           // A timed-out turn's process may still have written the file.
           takeLastMessage();
+          // What it spent until it stopped counts all the same.
+          account();
           return;
         }
         settled = true;
@@ -812,39 +1095,10 @@ export class PersistentCodexSession extends BaseOneShotSession {
         // below has always treated as a failure.
         const ok = !turnError && code === 0;
         this._recordTurnComplete(ok);
-
-        // Real usage from `turn.completed`. Falls back to zero rather than
-        // estimated tokens — better to have an honest "0" than a guess that
-        // misleads cost reporting.
-        //
-        // These are thread-cumulative, so they are *assigned*, not accumulated.
-        // Adding them summed a running total of running totals: with a constant
-        // per-turn prompt P, N turns reported P*N*(N+1)/2 against a true P*N —
-        // an (N+1)/2 overstatement that grew without bound (measured at 3.6x on
-        // a seven-turn session). The codex app-server sibling has always
-        // assigned; this brings `codex exec` in line with it.
-        if (lastUsage) {
-          const cumulativeIn = lastUsage.input_tokens ?? 0;
-          this._reportTurnInputTokens(cumulativeIn - (this._prevCumulativeIn ?? 0));
-          this._prevCumulativeIn = cumulativeIn;
-          // A resumed or forked thread with no rollout to read has no baseline: its figures include the
-          // earlier turns, so the turn is marked estimated rather than passed off as this session's own.
-          const base = this._usageBaseline ?? { in: 0, cached: 0, out: 0 };
-          if (!this._usageBaseline && this._resumedThread) this._markTurnEstimated();
-          this._stats.tokensIn = Math.max(0, cumulativeIn - base.in);
-          this._stats.tokensOut = Math.max(
-            0,
-            (lastUsage.output_tokens ?? 0) + (lastUsage.reasoning_output_tokens ?? 0) - base.out,
-          );
-          this._stats.cachedTokens = Math.max(0, (lastUsage.cached_input_tokens ?? 0) - base.cached);
-        }
-        this._updateCost();
-        // A fresh session has no rollout to read until its first turn has
-        // created one; retry now that the thread id is known.
-        this._readRollout();
+        account();
         // The context is the turn's last request, which only the rollout records.
         const lastRequestPrompt = this._lastRequestPrompt();
-        if (lastRequestPrompt !== undefined) this._reportTurnInputTokens(lastRequestPrompt);
+        if (lastRequestPrompt !== undefined) this._noteContext(lastRequestPrompt);
         this._reportRequests(options.callbacks, rolloutMark);
         // The answer alone when codex wrote it; otherwise the final_answer phase
         // (if present) or non-commentary streamed messages.
@@ -852,12 +1106,14 @@ export class PersistentCodexSession extends BaseOneShotSession {
         this._addHistory({ text, code });
 
         const images = [...this._generatedImages()].filter((p) => !imagesBefore.has(p));
+        const members = this._subAgentTurnUsage(subAgentsBefore);
         const event: StreamEvent = {
           type: 'result',
           result: text,
           stop_reason: ok ? 'end_turn' : 'error',
           session_id: this.codexThreadId,
           ...(images.length ? { generated_images: images.map((path): GeneratedImage => ({ path })) } : {}),
+          ...(members ? { member_usage: members } : {}),
         };
 
         this.emit(SESSION_EVENT.RESULT, event);
@@ -889,5 +1145,815 @@ export class PersistentCodexSession extends BaseOneShotSession {
   getStats(): ReturnType<BaseOneShotSession['getStats']> {
     const base = super.getStats();
     return { ...base, codexThreadId: this.codexThreadId };
+  }
+
+  // ── Usage and cost ─────────────────────────────────────────────────────
+
+  /** The last request's prompt size: the context figure, and `contextBreakdown`'s total. */
+  private _noteContext(tokens: number): void {
+    if (tokens <= 0) return;
+    this._contextTokens = tokens;
+    this._reportTurnInputTokens(tokens);
+  }
+
+  /**
+   * The session's totals: the main thread's, its sub-agents', and what no
+   * stream reports (side questions, reviewers), less what the thread had used
+   * before the session took it up (`_priorTotals`). What was added since the
+   * last call is priced now, each part at the model it ran on, so a per-send
+   * model or a sub-agent's own model bills as itself.
+   */
+  protected override _updateCost(): void {
+    const turnModel = this._turnModel ?? this._billedModel();
+    this._price('main', this._mainTotals, turnModel);
+    for (const [id, sub] of this._subAgents) this._price(id, sub.totals, sub.model ?? turnModel);
+    const main = codexTotalsSince(this._mainTotals, this._priorTotals.get('main'));
+    let input = main.input + this._extraTotals.input;
+    let cached = main.cached + this._extraTotals.cached;
+    let output = main.output + this._extraTotals.output;
+    for (const [id, sub] of this._subAgents) {
+      const own = codexTotalsSince(sub.totals, this._priorTotals.get(id));
+      input += own.input;
+      cached += own.cached;
+      output += own.output;
+    }
+    this._stats.tokensIn = input;
+    this._stats.cachedTokens = cached;
+    this._stats.tokensOut = output;
+    this._stats.costUsd = this._costParts.input + this._costParts.cached + this._costParts.output;
+  }
+
+  /**
+   * What the turn's sub-agents spent, apart from the main thread (`member_usage`, which a mode
+   * reports as its own member), and how many were still running when the process ended, which ends
+   * them: undefined when the turn started none.
+   */
+  private _subAgentTurnUsage(before: ReadonlyMap<string, CodexTokenTotals>):
+    | {
+        conversations: number;
+        tokensIn: number;
+        tokensOut: number;
+        cachedTokens: number;
+        costUsd: number;
+        stopped?: number;
+      }
+    | undefined {
+    const turnModel = this._turnModel ?? this._billedModel();
+    const ids: string[] = [];
+    const sum = { tokensIn: 0, tokensOut: 0, cachedTokens: 0, costUsd: 0 };
+    for (const [id, sub] of this._subAgents) {
+      const d = codexTotalsSince(sub.totals, before.get(id));
+      if (before.has(id) && d.input === 0 && d.output === 0) continue;
+      ids.push(id);
+      const cost = codexCostParts(sub.model ?? turnModel, d);
+      sum.tokensIn += d.input;
+      sum.tokensOut += d.output;
+      sum.cachedTokens += d.cached;
+      sum.costUsd += cost.input + cost.cached + cost.output;
+    }
+    if (!ids.length) return undefined;
+    const stopped = subAgentTurnsStopped(ids, Date.now(), codexSessionsRoot());
+    return {
+      conversations: ids.length,
+      ...sum,
+      costUsd: Math.round(sum.costUsd * 10000) / 10000,
+      ...(stopped ? { stopped } : {}),
+    };
+  }
+
+  private _price(bucket: string, now: CodexTokenTotals, model: string | undefined): void {
+    const prev = this._priced.get(bucket);
+    this._priced.set(bucket, { ...now });
+    this._addCost(model, codexTotalsSince(now, prev));
+  }
+
+  private _addCost(model: string | undefined, d: CodexTokenTotals): void {
+    const cost = codexCostParts(model, d);
+    this._costParts.input += cost.input;
+    this._costParts.cached += cost.cached;
+    this._costParts.output += cost.output;
+  }
+
+  /** Add usage no `turn.completed` reports, priced at `model`. */
+  private _addExtraUsage(usage: CodexTokenTotals, model?: string): void {
+    this._extraTotals = {
+      input: this._extraTotals.input + usage.input,
+      cached: this._extraTotals.cached + usage.cached,
+      output: this._extraTotals.output + usage.output,
+    };
+    this._addCost(model ?? this._billedModel(), usage);
+    this._updateCost();
+  }
+
+  override getCost(): CostBreakdown {
+    const base = super.getCost();
+    return {
+      ...base,
+      breakdown: {
+        inputCost: this._costParts.input,
+        cachedCost: this._costParts.cached,
+        outputCost: this._costParts.output,
+      },
+    };
+  }
+
+  /**
+   * The main thread's total after a turn that ended with no `turn.completed`
+   * (interrupted, stopped at a spend cap, timed out, failed): the newest its
+   * rollout recorded. A lower bound, as codex may not have written the count of
+   * its last request; the next `turn.completed`, thread-cumulative, brings the
+   * rest. Never moves a count back. Nothing for a thread that keeps no rollout.
+   */
+  private _mainTotalsFromRollout(): void {
+    if (this.options.noSessionPersistence || !this.codexThreadId) return;
+    const file = this._liveRollout(this.codexThreadId);
+    const recorded = file ? rolloutTotals(file) : undefined;
+    if (!recorded) return;
+    const now = this._mainTotals;
+    this._mainTotals = {
+      input: Math.max(now.input, recorded.input),
+      cached: Math.max(now.cached, recorded.cached),
+      output: Math.max(now.output, recorded.output),
+    };
+    // The next turn's prompt is what its cumulative count adds to this one.
+    if (recorded.input > (this._prevCumulativeIn ?? 0)) this._prevCumulativeIn = recorded.input;
+  }
+
+  /**
+   * Read the sub-agents' usage from their rollouts: their ids from what the
+   * main rollout gained since the last read, each one's total from its own.
+   * Best effort; an `--ephemeral` thread has no rollouts.
+   */
+  private _readSubAgents(): void {
+    if (!this._rolloutPath || this.options.noSessionPersistence) return;
+    try {
+      const { text, size } = readFileSlice(this._rolloutPath, { from: this._rolloutScanOffset });
+      // Up to the last full line: a torn one is read again next time.
+      const cut = text.lastIndexOf('\n');
+      if (cut >= 0) this._rolloutScanOffset += Buffer.byteLength(text.slice(0, cut + 1));
+      else if (size < this._rolloutScanOffset) this._rolloutScanOffset = 0;
+      for (const id of subAgentThreadIds(cut >= 0 ? text.slice(0, cut + 1) : '')) {
+        if (!this._subAgents.has(id)) this._subAgents.set(id, { totals: { ...ZERO } });
+      }
+      if (!this._subAgents.size) return;
+      for (const u of this._rolloutTail.subAgentUsage([...this._subAgents.keys()], codexSessionsRoot())) {
+        this._subAgents.set(u.threadId, { totals: u.totals, model: u.model });
+      }
+      this._updateCost();
+    } catch {
+      // Best effort: the main thread's usage stands.
+    }
+  }
+
+  /**
+   * What the turn running now has spent so far, from the thread's rollout,
+   * which codex writes as the turn goes (`codex exec --json` reports usage only
+   * once the turn completes): the main thread's total beyond its total when
+   * the turn began, and the sub-agents the turn has started, each at the model
+   * it ran on. While a review runs on a short-lived app-server, its reviewer's
+   * spend, read from the reviewer's rollout. Undefined when no turn or review is
+   * running or the thread keeps no rollout.
+   */
+  liveSpend(): number | undefined {
+    const review = this._job;
+    if (!this.currentProc && review?.reviewSince !== undefined && review.threadId) {
+      const reviewer = reviewRolloutUsage(review.threadId, review.reviewSince);
+      if (!reviewer.totals) return 0;
+      const cost = codexCostParts(reviewer.model ?? this._billedModel(), reviewer.totals);
+      return cost.input + cost.cached + cost.output;
+    }
+    if (!this.currentProc || this.options.noSessionPersistence || !this.codexThreadId) return undefined;
+    const file = this._liveRollout(this.codexThreadId);
+    if (!file) return undefined;
+    const usd = (model: string | undefined, d: CodexTokenTotals): number => {
+      const cost = codexCostParts(model, d);
+      return cost.input + cost.cached + cost.output;
+    };
+    try {
+      const start = this._liveStart;
+      // A thread this session took up already: its total before the turn is the last its rollout had then.
+      if (start?.file && start.size > 0 && !start.main) {
+        start.main = lastTotals(readFileSlice(start.file, { head: start.size }).text) ?? { ...ZERO };
+      }
+      // What the rollout gained since the turn began, read on from where the last reading stopped.
+      const turn = this._rolloutTail.read(file, start?.file === file ? start.size : 0) ?? { subAgents: [] };
+      const model = this._turnModel ?? this._billedModel();
+      let spent = turn.totals ? usd(model, codexTotalsSince(turn.totals, start?.main)) : 0;
+      // A sub-agent is a thread of the codex process, so only those this turn named can be running.
+      if (turn.subAgents.length) {
+        for (const u of this._rolloutTail.subAgentUsage(turn.subAgents, codexSessionsRoot())) {
+          spent += usd(u.model ?? model, codexTotalsSince(u.totals, this._priced.get(u.threadId)));
+        }
+      }
+      return spent;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The thread's rollout and the main thread's total as a turn begins (`_liveStart`). */
+  private _turnStart(): { file?: string; size: number; main?: CodexTokenTotals } {
+    const main = this._priced.get('main');
+    const file = this.options.noSessionPersistence ? undefined : this._rolloutPath;
+    if (!file) return { size: 0, ...(main ? { main } : {}) };
+    let size = 0;
+    try {
+      size = statSync(file).size;
+    } catch {
+      // Gone: the turn's readings start from nothing.
+    }
+    return { file, size, ...(main ? { main } : {}) };
+  }
+
+  /** The thread's rollout, which a first turn creates as it runs (`_rolloutPath` is set once it ends). */
+  private _liveRollout(threadId: string): string | undefined {
+    if (this._rolloutPath) return this._rolloutPath;
+    if (this._liveRolloutPath?.threadId !== threadId) {
+      const found = findCodexRollout(threadId);
+      if (!found) return undefined;
+      this._liveRolloutPath = { threadId, path: found };
+    }
+    return this._liveRolloutPath.path;
+  }
+
+  // ── The short-lived app-server ─────────────────────────────────────────
+
+  /** The process of the turn running now, else the app-server of the thread job running now. */
+  override get pid(): number | undefined {
+    return super.pid ?? this._job?.client?.pid;
+  }
+
+  /** A thread job keeps the session busy as a turn does: the thread is loaded in another process. */
+  override get isBusy(): boolean {
+    return super.isBusy || !!this._job;
+  }
+
+  /**
+   * Stop the turn running now, or else the thread job (a review, a compaction,
+   * …): its app-server is closed, which ends the job's turn. False when neither runs.
+   */
+  override interruptRun(): boolean {
+    if (super.interruptRun()) return true;
+    const job = this._job;
+    if (!job || job.stopped) return false;
+    job.stopped = true;
+    job.client?.close();
+    return true;
+  }
+
+  override stop(): Promise<void> {
+    const ended = super.stop();
+    if (this._job) this._job.stopped = true;
+    for (const client of this._appClients) client.close();
+    this._mcpSecrets.dispose();
+    return ended;
+  }
+
+  /**
+   * Run `fn` on a short-lived app-server, closed whatever happens; `stop()`
+   * closes it too. `job`: a thread job, given the server as it opens, and
+   * refused then if it was stopped while the server started.
+   */
+  private async _appClient<T>(fn: (client: CodexAppClient) => Promise<T>, job?: ThreadJob): Promise<T> {
+    const client = await CodexAppClient.open(this.codexClientOptions());
+    this._appClients.add(client);
+    try {
+      if (job) job.client = client;
+      if (!this.isReady || job?.stopped) throw new Error('the session was stopped or interrupted');
+      return await fn(client);
+    } finally {
+      this._appClients.delete(client);
+      client.close();
+    }
+  }
+
+  /** Run `fn` as the session's thread job (`ThreadJob`). No turn or other job may be running. */
+  private async _runJob<T>(what: string, fn: (client: CodexAppClient, job: ThreadJob) => Promise<T>): Promise<T> {
+    if (this.isBusy) throw new Error(`${what}: a turn is running on the thread; wait for it to end`);
+    const job: ThreadJob = { stopped: false };
+    this._job = job;
+    try {
+      return await this._appClient((client) => fn(client, job), job);
+    } finally {
+      if (this._job === job) this._job = undefined;
+    }
+  }
+
+  /** Spawn options for a short-lived app-server that sees what this session's turns see. */
+  codexClientOptions(): {
+    bin: string;
+    cwd?: string;
+    launcher?: readonly string[];
+    args: string[];
+    env: Record<string, string>;
+  } {
+    const mcp = codexMcp(
+      this.options.mcpServers,
+      (this.options.sandboxMode || 'workspace-write') === 'read-only',
+      this._mcpSecrets,
+    );
+    return {
+      bin: this.engineBin,
+      cwd: this.options.cwd,
+      launcher: this.options.launcher,
+      env: mcp.env,
+      args: [
+        ...mcp.args,
+        ...codexConfigArgs(this.options.codexConfig),
+        ...codexFeatureArgs(this.options.codexFeatures),
+        ...this._reasoningEffortArgs(),
+      ],
+    };
+  }
+
+  /** The thread, or why there is none to work on. */
+  private _requireThread(what: string): string {
+    if (!this.codexThreadId) throw new Error(`${what} needs the session's thread; send a first message`);
+    if (this.options.noSessionPersistence) {
+      throw new Error(
+        `${what} loads the thread in another codex process, and an ephemeral thread (noSessionPersistence) has no rollout to load`,
+      );
+    }
+    return this.codexThreadId;
+  }
+
+  /** Run `fn` with this session's thread loaded on a short-lived app-server, as its thread job. */
+  private async _withThread<T>(what: string, fn: (client: CodexAppClient, threadId: string) => Promise<T>): Promise<T> {
+    const threadId = this._requireThread(what);
+    return this._runJob(what, async (client, job) => {
+      job.threadId = await this._loadThread(client, threadId);
+      return fn(client, threadId);
+    });
+  }
+
+  /** Load the session's thread on `client` (`thread/resume`), as its turns run: in its directory, sandbox and model. */
+  private async _loadThread(client: CodexAppClient, threadId: string): Promise<string> {
+    await client.request('thread/resume', {
+      threadId,
+      ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
+      ...(this.options.model ? { model: this.options.model } : {}),
+      sandbox: this.options.sandboxMode || 'workspace-write',
+      approvalPolicy: 'never',
+      excludeTurns: true,
+    });
+    return threadId;
+  }
+
+  /**
+   * A thread of its own for a review on a session whose thread has not started
+   * (`thread/start`): in the session's directory, on its model, with its
+   * instructions, read-only, as a review only reads (a writable `thread/start` in
+   * a git repository would also record the project as trusted in the user's
+   * config). Kept on disk, so the reviewer's spend can be read from its rollout.
+   * The session's own thread still starts with its first message, with all
+   * that turn sets (`--add-dir`, `--profile`, a fork).
+   */
+  private async _startReviewThread(client: CodexAppClient): Promise<string> {
+    const instructions = this.options.appendSystemPrompt?.trim();
+    const resp = (await client.request('thread/start', {
+      ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
+      ...(this.options.model ? { model: this.options.model } : {}),
+      sandbox: 'read-only',
+      approvalPolicy: 'never',
+      ...(instructions ? { developerInstructions: instructions } : {}),
+    })) as { thread?: { id?: unknown } } | undefined;
+    const id = resp?.thread?.id;
+    if (typeof id !== 'string' || !id) throw new Error('codex app-server did not return a thread id from thread/start');
+    return id;
+  }
+
+  /**
+   * Start a turn on the loaded thread and wait for it to end: the root turn
+   * the response names, or, when it names none, the first root turn of the
+   * thread to end. Returns what the turn left.
+   */
+  private async _threadTurn(
+    client: CodexAppClient,
+    threadId: string,
+    start: () => Promise<unknown>,
+    timeoutMs: number,
+  ): Promise<{
+    status: string;
+    review?: string;
+    answer?: string;
+    shell?: { output: string; exitCode: number | null };
+    error?: string;
+    lastTokens?: number;
+  }> {
+    type Note = {
+      threadId?: string;
+      turnId?: string;
+      turn?: { id?: string; rootTurnId?: string | null; status?: string; error?: { message?: string } | null };
+      item?: Record<string, unknown>;
+      tokenUsage?: { last?: { inputTokens?: number; totalTokens?: number } };
+    };
+    const ended = new Map<string, Note>();
+    const out: {
+      review?: string;
+      answer?: string;
+      shell?: { output: string; exitCode: number | null };
+      lastTokens?: number;
+    } = {};
+    let wake: (() => void) | undefined;
+    const onNote = (method: string, params: unknown) => {
+      const p = (params ?? {}) as Note;
+      if (p.threadId !== threadId) return;
+      if (method === 'item/completed' && p.item) {
+        if (p.item.type === 'exitedReviewMode' && typeof p.item.review === 'string') out.review = p.item.review;
+        if (p.item.type === 'agentMessage' && typeof p.item.text === 'string') out.answer = p.item.text;
+        if (p.item.type === 'commandExecution' && p.item.source === 'userShell') {
+          out.shell = {
+            output: typeof p.item.aggregatedOutput === 'string' ? p.item.aggregatedOutput : '',
+            exitCode: typeof p.item.exitCode === 'number' ? p.item.exitCode : null,
+          };
+        }
+      } else if (method === 'thread/tokenUsage/updated') {
+        const last = p.tokenUsage?.last;
+        const n = last?.inputTokens && last.inputTokens > 0 ? last.inputTokens : last?.totalTokens;
+        if (typeof n === 'number' && n > 0) out.lastTokens = n;
+      } else if (method === 'turn/completed' && p.turn?.id && (!p.turn.rootTurnId || p.turn.rootTurnId === p.turn.id)) {
+        ended.set(p.turn.id, p);
+        wake?.();
+      }
+    };
+    client.on('notification', onNote);
+    try {
+      const resp = (await start()) as { turn?: { id?: string } } | undefined;
+      const id = resp?.turn?.id;
+      const deadline = Date.now() + timeoutMs;
+      const pick = (): Note | undefined => (id ? ended.get(id) : [...ended.values()][0]);
+      let done = pick();
+      while (!done) {
+        const left = deadline - Date.now();
+        if (left <= 0) throw new Error(`codex app-server: the turn did not end within ${timeoutMs} ms`);
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, left);
+          wake = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          client.once('close', () => {
+            clearTimeout(timer);
+            reject(new Error('codex app-server exited before the turn ended'));
+          });
+        });
+        done = pick();
+      }
+      return {
+        status: done.turn?.status ?? 'completed',
+        ...out,
+        ...(done.turn?.error?.message ? { error: done.turn.error.message } : {}),
+      };
+    } finally {
+      client.off('notification', onNote);
+    }
+  }
+
+  // ── Capabilities ───────────────────────────────────────────────────────
+
+  /**
+   * Compact the thread on a short-lived app-server (`thread/resume`, then
+   * `thread/compact/start`), and resolve when the compaction's turn has ended.
+   * The next `codex exec resume` goes on from the compacted thread. Codex
+   * compacts with its own prompt; `summary` is not used.
+   */
+  async compactDetailed(_summary?: string): Promise<CompactOutcome> {
+    const preTokens = this._contextTokens;
+    // Nothing to compact, and no process to start: said, not thrown, so an
+    // auto-compaction gate does not fail the send it runs before.
+    if (!this.codexThreadId) {
+      return { ok: false, trigger: 'manual', note: 'nothing to compact yet: the thread starts with the first message' };
+    }
+    if (this.options.noSessionPersistence) {
+      return {
+        ok: false,
+        trigger: 'manual',
+        note: 'an ephemeral thread (noSessionPersistence) has no rollout another codex process can load to compact it',
+      };
+    }
+    const turn = await this._withThread('compaction', (client, threadId) =>
+      this._threadTurn(
+        client,
+        threadId,
+        () => client.request('thread/compact/start', { threadId }),
+        THREAD_JOB_TIMEOUT_MS,
+      ),
+    );
+    const ok = turn.status === 'completed';
+    if (ok && turn.lastTokens) this._noteContext(turn.lastTokens);
+    return {
+      ok,
+      trigger: 'manual',
+      ...(preTokens > 0 ? { preTokens } : {}),
+      ...(ok && turn.lastTokens && turn.lastTokens !== preTokens ? { postTokens: turn.lastTokens } : {}),
+      ...(ok ? {} : { note: turn.error ?? `the compaction ended ${turn.status}` }),
+    };
+  }
+
+  /** `compact()` is `compactDetailed()` as a TurnResult. */
+  override async compact(summary?: string): Promise<TurnResult> {
+    const outcome = await this.compactDetailed(summary);
+    const text = outcome.ok
+      ? 'Codex thread compacted'
+      : `Codex thread compaction failed${outcome.note ? `: ${outcome.note}` : ''}`;
+    return { text, event: { type: 'result', result: text, ...(outcome.ok ? {} : { is_error: true }) } };
+  }
+
+  /**
+   * A side question (`thread/sample` on a short-lived app-server): answered
+   * from the thread's context after its latest turn, not added to it, no tools.
+   */
+  async askAside(question: string, opts: { timeout?: number } = {}): Promise<AsideOutcome> {
+    // Loading the thread appends to its rollout, which a running `codex exec`
+    // writes too: the aside waits for no turn, it refuses beside one.
+    const resp = await this._withThread('a side question', async (client, threadId) => {
+      const expectedTurnId = await latestCodexTurnId(client, threadId);
+      if (!expectedTurnId) throw new Error('a side question samples the thread after a turn; send a first message');
+      return (await client.request(
+        'thread/sample',
+        { threadId, expectedTurnId, prompt: question },
+        opts.timeout || AUX_TIMEOUT_MS,
+      )) as {
+        text?: string | null;
+        inputTokens?: number | null;
+        cachedInputTokens?: number | null;
+        outputTokens?: number | null;
+      };
+    });
+    this._addExtraUsage({
+      input: resp?.inputTokens ?? 0,
+      cached: resp?.cachedInputTokens ?? 0,
+      output: resp?.outputTokens ?? 0,
+    });
+    if (typeof resp?.text !== 'string') {
+      throw new Error(
+        'the side question got no text answer: the model tried to call a tool, which a side question cannot',
+      );
+    }
+    return { text: resp.text };
+  }
+
+  /** Drop the last `turns` turns (`thread/revert` on a short-lived app-server); the files stay as they are. */
+  async rewind(target: RewindTarget): Promise<RewindOutcome> {
+    if (target.messageId !== undefined)
+      throw new Error('codex rewinds by turns (thread/revert), not to a message; give turns');
+    if (target.files) {
+      throw new Error(
+        'restoring files on rewind is not supported on codex: thread/revert changes the conversation only; omit files',
+      );
+    }
+    const turns = target.turns ?? 1;
+    await this._withThread('rewind', (client, threadId) => revertCodexTurns(client, threadId, turns));
+    // The reverted thread goes on in a rollout file of its own: read that one from now on.
+    this._rolloutRead = false;
+    this._rolloutPath = undefined;
+    this._liveRolloutPath = undefined;
+    this._rolloutScanOffset = 0;
+    return { ok: true, turnsRemoved: turns, filesRestored: false };
+  }
+
+  /** Each turn is a new process: the next one runs `--model <model>`. */
+  async setModelLive(model: string): Promise<boolean> {
+    this.options.model = model;
+    return true;
+  }
+
+  /** Each turn is a new process: the next one takes the effort. */
+  async setEffortLive(_level: EffortLevel): Promise<boolean> {
+    return true;
+  }
+
+  /** The last request's prompt against the window codex enforces; codex gives no categories. */
+  async contextBreakdown(): Promise<ContextBreakdown | undefined> {
+    if (this._contextTokens <= 0) return undefined;
+    const window = this._effectiveContextWindow();
+    return { totalTokens: this._contextTokens, ...(window ? { windowTokens: window } : {}) };
+  }
+
+  // ── Commands ───────────────────────────────────────────────────────────
+
+  private async _listSkills(): Promise<CodexSkill[]> {
+    if (this._skills && Date.now() - this._skills.at < SKILLS_CACHE_MS) return this._skills.skills;
+    const skills = await this._appClient((client) => listCodexSkills(client, this.options.cwd));
+    this._skills = { at: Date.now(), skills };
+    return skills;
+  }
+
+  /** The built-in commands and the directory's enabled skills. */
+  async listCommands(): Promise<EngineCommand[]> {
+    const builtins = codexBuiltinCommands({
+      engine: 'codex',
+      sandboxMode: this.options.sandboxMode || 'workspace-write',
+    });
+    let skills: CodexSkill[] = [];
+    try {
+      skills = await this._listSkills();
+    } catch (err) {
+      this.emit(SESSION_EVENT.LOG, `[codex] skills/list failed: ${(err as Error).message}`);
+    }
+    return [...builtins, ...codexSkillCommands(skills, builtins)];
+  }
+
+  /**
+   * Run a command: an info list, `exec`, and the reads of the stored thread
+   * (`thread`, `items`, `search`) on a short-lived app-server; `rename`,
+   * `memories <arg>`, `compact`, `review`, `inject`, `shell` with the thread
+   * loaded on one; `init` and a skill as a turn (`$name` for a skill). Slash
+   * text is never sent: Codex reads it as a prompt.
+   */
+  async runCommand(
+    name: string,
+    args?: string,
+    opts: { timeout?: number; callbacks?: StreamCallbacks } = {},
+  ): Promise<CommandOutcome> {
+    if (!this.isReady) throw new Error('Session not ready. Call start() first.');
+    // A command that runs a model turn (`review`, `init`, a skill) gets a turn's default; an info or
+    // thread call, and `shell`, the shorter one of work that is not an agent turn.
+    const timeout = opts.timeout || TURN_TIMEOUT_MS;
+    const auxTimeout = opts.timeout || AUX_TIMEOUT_MS;
+    switch (name) {
+      case 'rollout': {
+        const file = this.codexThreadId ? (this._rolloutPath ?? findCodexRollout(this.codexThreadId)) : undefined;
+        return {
+          name,
+          ok: !!file,
+          text:
+            file ??
+            (this.codexThreadId
+              ? 'the thread has no rollout file (an ephemeral thread writes none)'
+              : "the session's thread starts with the first message"),
+          data: { path: file ?? null },
+          startedTurn: false,
+        };
+      }
+      case 'compact': {
+        const outcome = await this.compactDetailed();
+        return {
+          name,
+          ok: outcome.ok,
+          text: outcome.ok ? 'compacted' : (outcome.note ?? 'the compaction failed'),
+          data: outcome,
+          startedTurn: false,
+          ...(outcome.ok ? {} : { error: outcome.note }),
+        };
+      }
+      case 'review':
+        return this._runReview(args, timeout);
+      case 'init':
+        return this._commandTurn(name, CODEX_INIT_PROMPT, timeout, opts.callbacks);
+      case 'inject': {
+        const text = args?.trim();
+        if (!text) throw new Error('/inject takes the text to add to the thread');
+        await this._withThread('/inject', (client, threadId) =>
+          client.request('thread/inject_items', {
+            threadId,
+            items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
+          }),
+        );
+        return { name, ok: true, text: 'added to the thread history; the next turn reads it', startedTurn: false };
+      }
+      case 'shell':
+        return this._runShell(args, auxTimeout);
+    }
+    const isBuiltin = codexBuiltinCommands({ engine: 'codex', sandboxMode: 'danger-full-access' }).some(
+      (c) => c.name === name,
+    );
+    if (isBuiltin) {
+      // `memories` without an argument reads a status; with one, and `rename`, need the thread loaded.
+      const touchesThread = codexCommandNeedsThread(name) || (name === 'memories' && !!args?.trim());
+      const cwd = this.options.cwd ?? process.cwd();
+      const run = (client: CodexAppClient, threadId?: string) =>
+        runCodexInfoCommand(client, name, args, {
+          engine: 'codex',
+          cwd: this.options.cwd,
+          threadId,
+          sandboxPolicy: codexSandboxPolicy(
+            this.options.sandboxMode,
+            (this.options.addDir ?? []).map((d) => resolvePath(cwd, d)),
+          ),
+          timeoutMs: auxTimeout,
+        });
+      let outcome: CommandOutcome | undefined;
+      if (touchesThread) outcome = await this._withThread(`/${name}`, (client, threadId) => run(client, threadId));
+      else if (codexCommandReadsStoredThread(name)) {
+        // The stored thread is read as it is, a turn in flight or not: nothing is loaded.
+        const threadId = this._requireThread(`/${name}`);
+        outcome = await this._appClient((client) => run(client, threadId));
+      } else outcome = await this._appClient((client) => run(client, this.codexThreadId));
+      if (outcome) return outcome;
+    }
+    const skill = (await this._listSkills()).find((s) => s.name === name && s.enabled);
+    if (skill) {
+      const text = args?.trim();
+      return this._commandTurn(name, `$${skill.name}${text ? ` ${text}` : ''}`, timeout, opts.callbacks);
+    }
+    throw unknownCodexCommand(name, 'codex');
+  }
+
+  /** A command that runs one model turn (`init`, a skill), as a CommandOutcome. */
+  private async _commandTurn(
+    name: string,
+    text: string,
+    timeout: number,
+    callbacks: StreamCallbacks | undefined,
+  ): Promise<CommandOutcome> {
+    try {
+      const r = (await this.send(text, { waitForComplete: true, timeout, callbacks })) as TurnResult;
+      return { name, ok: true, text: r.text, startedTurn: true };
+    } catch (err) {
+      return { name, ok: false, text: '', startedTurn: true, error: (err as Error).message };
+    }
+  }
+
+  /**
+   * `review/start` on a short-lived app-server: inline on the session's thread,
+   * as the TUI's /review, or, before the session's first message, on a thread
+   * started for it (`_startReviewThread`). The answer is the `exitedReviewMode`
+   * item. The reviewer reports no usage, so its rollout is read: while it runs
+   * (`liveSpend`) and once it ends, stopped or not. Counted as a turn of this session.
+   */
+  private async _runReview(args: string | undefined, timeout: number): Promise<CommandOutcome> {
+    if (this.options.noSessionPersistence) {
+      throw new Error(
+        "/review runs on a short-lived codex app-server and is billed from its reviewer's rollout, " +
+          'and an ephemeral session (noSessionPersistence) keeps no rollout to load its thread from or read the spend in',
+      );
+    }
+    const target = codexReviewTarget(args);
+    const since = Date.now();
+    let reviewed: string | undefined;
+    let turn: Awaited<ReturnType<PersistentCodexSession['_threadTurn']>>;
+    try {
+      turn = await this._runJob('/review', async (client, job) => {
+        const threadId = this.codexThreadId
+          ? await this._loadThread(client, this.codexThreadId)
+          : await this._startReviewThread(client);
+        reviewed = job.threadId = threadId;
+        job.reviewSince = since;
+        return this._threadTurn(
+          client,
+          threadId,
+          () => client.request('review/start', { threadId, target }),
+          Math.max(timeout, THREAD_JOB_TIMEOUT_MS),
+        );
+      });
+    } catch (err) {
+      // Stopped (an interrupt, a spend cap, the session's stop) or failed once it ran: its spend still counts.
+      if (reviewed) {
+        this._addReviewerUsage(reviewed, since);
+        this._recordTurnComplete(false);
+      }
+      throw err;
+    }
+    const ok = turn.status === 'completed';
+    this._recordTurnComplete(ok);
+    if (reviewed) this._addReviewerUsage(reviewed, since);
+    const text = turn.review ?? turn.answer ?? '';
+    this._addHistory({ text, code: ok ? 0 : 1 });
+    return {
+      name: 'review',
+      ok,
+      text,
+      startedTurn: true,
+      ...(ok ? {} : { error: turn.error ?? `the review ended ${turn.status}` }),
+    };
+  }
+
+  /** The spend of the reviewer a review of `threadId` that began at `since` ran, from its rollout. */
+  private _addReviewerUsage(threadId: string, since: number): void {
+    const reviewer = reviewRolloutUsage(threadId, since);
+    if (reviewer.totals) this._addExtraUsage(reviewer.totals, reviewer.model);
+  }
+
+  /**
+   * `thread/shellCommand`, the TUI's `!cmd`, on a short-lived app-server. It
+   * runs unsandboxed, so only a `danger-full-access` session runs it.
+   */
+  private async _runShell(args: string | undefined, timeout: number): Promise<CommandOutcome> {
+    if ((this.options.sandboxMode || 'workspace-write') !== 'danger-full-access') {
+      throw new Error(
+        '/shell runs its command unsandboxed (thread/shellCommand), so it runs only on a danger-full-access session',
+      );
+    }
+    const command = args?.trim();
+    if (!command) throw new Error('/shell takes the command to run');
+    const turn = await this._withThread('/shell', (client, threadId) =>
+      this._threadTurn(
+        client,
+        threadId,
+        () => client.request('thread/shellCommand', { threadId, command, timeoutMs: timeout }),
+        timeout + 5_000,
+      ),
+    );
+    const exitCode = turn.shell?.exitCode ?? null;
+    const ok = turn.status === 'completed' && (exitCode === null || exitCode === 0);
+    return {
+      name: 'shell',
+      ok,
+      text: turn.shell?.output ?? '',
+      data: { exitCode },
+      startedTurn: false,
+      ...(ok ? {} : { error: `the command exited with ${exitCode ?? turn.status}` }),
+    };
   }
 }

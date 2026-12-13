@@ -29,20 +29,30 @@ which no check is recognised is refused at start rather than dropped.
 
 Concretely: there is no shell string anywhere. A `command` check is argv.
 
+**Contracts an agent writes.** A session's agent can hand clawo a contract of its own: in a workflow it writes
+(`authoredBy: 'agent'`, the `workflow/start` route; [workflow.md](./workflow.md#workflows-an-agent-writes)), in a
+member's `mode` there, in a mode it delegates, or in a mode a session working for its workflow runs. Such a contract is
+the agent's assessment, not the caller's: its checks may hold only `file` and `diff_policy` checks — `command`,
+`metric`, `http` and `screenshot` run on the host, and are refused unless the session itself runs commands unsandboxed
+with permissions bypassed — and a pass of it is **self-assessed**. The run ends `unverified`, never `verified`, with
+`outcomeReason` saying why, `RunRecord.selfAssessed.passed`, and `verification.selfAssessed: true` on `workflow_status`;
+a mode's result reads `verdict: 'self-assessed'`. A contract the caller supplies alongside (`delegation.contract`, a
+`contract` sent with the spec by the caller) decides as any other.
+
 ## Check types
 
-| Type          | Fields                                                                                                         | What it does                                                                                                                                    | Passes when                                                                                                              |
-| ------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `command`     | `cmd`, `args`, `cwd`, `expectExit`, `timeoutMs`                                                                | Runs argv in a directory (`cwd` is relative to where the checks run)                                                                            | Exit code equals `expectExit` (default 0)                                                                                |
-| `http`        | `url`, `expectStatus`, `timeoutMs`, `intervalMs`                                                               | GETs a URL every `intervalMs` (default 1 s) until the deadline                                                                                  | Status equals `expectStatus` (default 200)                                                                               |
-| `screenshot`  | `url`, `viewports` (`[{ width, height, label? }]`), `browserBin`, `timeoutMs`                                  | Captures the page at each viewport with headless Chrome and stores the PNGs                                                                     | Every viewport produced a non-empty image                                                                                |
-| `diff_policy` | `maxFiles`, `forbidPaths`, `requirePaths`                                                                      | Compares the change set against the recorded baseline                                                                                           | At most `maxFiles` files changed, none under a `forbidPaths` entry, and at least one under a `requirePaths` entry        |
-| `file`        | `path`, `exists`, `matches`                                                                                    | Checks a path, relative to where the checks run                                                                                                 | Exists (or is absent when `exists: false`) and, if `matches` is given, its contents match that regex                     |
-| `metric`      | `cmd`, `args`, `cwd`, `json` or `pattern`, `direction`, `min`, `max`, `minDelta`, `maxRegression`, `timeoutMs` | Runs argv and reads one number from its standard output; with `minDelta` or `maxRegression`, runs the same command on the run's base commit too | The number is within `min`/`max`, and better than the base's by at least `minDelta` and worse by at most `maxRegression` |
+| Type          | Fields                                                                                                         | What it does                                                                                                                                    | Passes when                                                                                                                     |
+| ------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `command`     | `cmd`, `args`, `cwd`, `expectExit`, `timeoutMs`, `mustFailOnBase`, `canary`                                    | Runs argv in a directory (`cwd` is relative to where the checks run)                                                                            | Exit code equals `expectExit` (default 0); a recognised test runner also fails its canary; with `mustFailOnBase`, fails on base |
+| `http`        | `url`, `expectStatus`, `timeoutMs`, `intervalMs`                                                               | GETs a URL every `intervalMs` (default 1 s) until the deadline                                                                                  | Status equals `expectStatus` (default 200)                                                                                      |
+| `screenshot`  | `url`, `viewports` (`[{ width, height, label? }]`), `browserBin`, `timeoutMs`                                  | Captures the page at each viewport with headless Chrome and stores the PNGs                                                                     | Every viewport produced a non-empty image                                                                                       |
+| `diff_policy` | `maxFiles`, `forbidPaths`, `requirePaths`                                                                      | Compares the change set against the recorded baseline                                                                                           | At most `maxFiles` files changed, none under a `forbidPaths` entry, and at least one under a `requirePaths` entry               |
+| `file`        | `path`, `exists`, `matches`                                                                                    | Checks a path, relative to where the checks run                                                                                                 | Exists (or is absent when `exists: false`) and, if `matches` is given, its contents match that regex                            |
+| `metric`      | `cmd`, `args`, `cwd`, `json` or `pattern`, `direction`, `min`, `max`, `minDelta`, `maxRegression`, `timeoutMs` | Runs argv and reads one number from its standard output; with `minDelta` or `maxRegression`, runs the same command on the run's base commit too | The number is within `min`/`max`, and better than the base's by at least `minDelta` and worse by at most `maxRegression`        |
 
 Each check may also carry an `id` (default `<type>-<n>`, used in the evidence) and
 `required`. The contract itself is `{ id?, checks, fixOnFailureRounds?,
-protectTests?, protectPaths?, checkEnv?, passEnv? }`. `forbidPaths` and `requirePaths` are path prefixes matched by
+protectTests?, protectPaths?, checkEnv?, passEnv?, tamperChecks? }`. `forbidPaths` and `requirePaths` are path prefixes matched by
 whole segments (`src` covers `src/a.ts`, not `srcfoo/a.ts`), not globs. A `file`
 check's `matches` is compiled with RE2, so matching takes linear time whatever
 the file holds; lookarounds and backreferences are refused as an invalid matcher.
@@ -183,8 +193,8 @@ When the agent was sandboxed — Codex and `codex-app` by default (`workspace-wr
 no variable named like a secret in its shell), an explicit `sandboxMode` of `read-only` or
 `workspace-write` on any engine, or a `launcher` — a check with the server's environment would be the
 way out for that code: run outside the sandbox with every key the server holds. So in a run where any
-agent, goal, or fan-out or council agent worked in a sandbox, command and `metric` checks run with a
-**minimal environment**:
+agent, goal, fan-out or council agent, map item or swarm coordinator worked in a sandbox, command and `metric`
+checks run with a **minimal environment**:
 
 - kept: `PATH`, `HOME`, `USER`, `SHELL`, `LANG`, `TERM`, `TMPDIR`, `TZ`, `CI`, CA bundle paths, and the
   toolchains' own variables (`LC_*`, `XDG_*`, `NODE_*`, `npm_config_*`, `PYTHON*`, `PIP_*`, `UV_*`,
@@ -199,8 +209,12 @@ credential, which no check ever gets). `checkEnv: "minimal"` or `"inherit"` on t
 decides it either way. The evidence bundle records the mode, why, and the `passEnv` names
 (`checkEnv`), never a value; `clawo verify` prints it when the environment was minimal. `verify_run` has
 no record of who did the work and inherits unless the contract says `minimal`; Autoloop's gate decides by
-the Coder's engine. The base-commit run of a `metric` check, and every fix-on-red re-run, use the same
-environment.
+the Coder's engine. The checks of a mode's contract on its native and source routes
+([sessions.md](./sessions.md#modes)) get theirs from the agent that did the work — the session, or the child that ran
+the mode — as a run's get theirs from its agents: minimal when it ran sandboxed, as an agent held to a session that
+does not bypass permissions does, and the server's environment when it bypassed permissions unsandboxed. The SDK's
+`verifyRun` takes that agent as `agent`, and the tests as the mode found them as `baseTests`. The base-commit run
+of a `metric` check, and every fix-on-red re-run, use the same environment.
 
 ## Fix-on-red
 
@@ -211,8 +225,11 @@ ignored; only the re-run decides. Set it to 0 (the default) to disable.
 Each round's fixer is a session in the checks' directory, given every failing required
 check and its output, framed as data, with a 20-minute turn. It runs as the verifier
 node's `fixer` says (engine, model, permissions, sandbox; `solve` gives it the
-implementer's), otherwise on the default engine with `bypassPermissions`. Its cost
-counts toward the run's. The verifier's node timeout includes the fix turns.
+implementer's), otherwise on the default engine, written into the run's spec when the run starts, with
+`bypassPermissions` (held to the session a run is for, as every agent of it is). Its cost
+counts toward the run's: under the run's `maxBudgetUsd` each fixer session is capped at what is left
+of it, and no further round starts once it is spent (the verdict is then the last run of the checks).
+The verifier's node timeout includes the fix turns.
 Fix-on-red runs only inside a workflow's verifier node: `verify_run` runs the checks
 once and ignores the field.
 
@@ -265,9 +282,17 @@ whether it passed or not and runs again before every fixer round.
   refuted, since it changes what they do.
 - **Not considered:** installed dependencies (`node_modules/`, `vendor/`,
   `site-packages/`, `.venv/`), which ship their own tests and configs.
-- **Opting out:** set `"protectTests": false` when changing existing tests is the task.
+- **Told to the agents:** in a mode that writes under a contract, on every route, the
+  agents are told what the contract checks and what this check protects: the tests and
+  configuration that exist when the work starts, and `protectPaths`, may not be changed or
+  deleted, while a new test file of their own is fine.
+- **Opting out:** set `"protectTests": false` when changing existing tests is the task. The
+  paths the contract names in `protectPaths` stay protected: the check then covers those only.
 - **Where it applies:** kernel runs in a git repository with a `command` check that
-  protects tests, including a subflow's verifier, which uses its parent run's record.
+  protects tests, including a subflow's verifier, which uses its parent run's record,
+  and a mode's contract on the native and source routes ([sessions.md](./sessions.md#modes)),
+  whose tests are recorded before the mode's send and compared when the contract is
+  checked; outside a git repository such a mode reports the check as not checked.
   The record is taken only for such runs and for runs with a `subflow` node. A record
   git could not take in a repository fails the check, rather than letting the run pass
   unchecked. A run with no record (created before this check existed) reports it as not
@@ -279,7 +304,86 @@ whether it passed or not and runs again before every fixer round.
   settings inside general config (`vite.config.*`, `pyproject.toml`, `setup.cfg`,
   `Makefile` — name them in `protectPaths` when they matter),
   files hidden by `.gitignore`, and source code that special-cases the test
-  environment. It closes the direct route, not every route.
+  environment. It closes the direct route, not every route;
+  [anti-tampering](#anti-tampering-tamperchecks-and-canary) covers part of the rest.
+
+## Vacuous checks (`mustFailOnBase`)
+
+A command check that already passed on the run's base commit proves nothing about
+the run's changes. Setting `mustFailOnBase: true` on a `command` check requires
+the check to fail on `baseSha`:
+
+- **Default `false`:** regression gates (`npm test`, `npm run build`, `npm run lint`)
+  are expected to pass on `baseSha`. Set `mustFailOnBase: true` on a check that
+  reproduces the bug: a repro test that must fail before the fix.
+- **How it runs:** only after the command passes on the candidate tree (so a
+  failing candidate pays no base-run overhead). The same command runs in a
+  temporary detached git worktree of `baseSha`, with `node_modules` and `.venv`
+  linked in, as a `metric` check's base run does. The test files the run started
+  with that differ from `baseSha` (a repro test written and not yet committed,
+  say) are copied into that worktree first, so the check runs the same tests
+  against the old code; tests the agent added during the run are not. The result
+  is cached in the run's baseline store, so fix rounds do not repeat it.
+- **Verdict:** if the base run also exits with `expectExit`, the check fails with
+  `vacuous: true` (`[VACUOUS]` in `clawo verify`) and cannot verify the run. A run
+  stops without fix rounds when a required check is vacuous, since editing the
+  candidate tree cannot change `baseSha`.
+- **Base-run errors:** a missing `baseSha`, a failed worktree checkout, a base
+  timeout, or a command that fails to start (`ENOENT` / exit 127) fails the check
+  rather than passing it unchecked.
+- **What it does not catch:** a check that relies on untracked build output
+  (`dist/`), absent from a fresh worktree of `baseSha`, exits non-zero there and
+  looks like a base failure. Put the build step inside the check command or run
+  against source directly.
+
+## Anti-tampering (`tamperChecks` and `canary`)
+
+Two checks cover routes [protected tests](#protected-tests) cannot see: test
+settings inside general config files (`vite.config.*`, `pyproject.toml`,
+`setup.cfg`), and production code that branches on the test environment. Both
+are on by default for contracts with a `command` check; set `tamperChecks: false`
+on the contract to turn them off (for example, in a repository whose production
+code inspects test runners on purpose).
+
+- **Canary run (`canary`):** when a `command` check with `expectExit: 0` passes
+  and invokes a recognised test runner (`vitest`, `jest`, `pytest`, `go test`,
+  `node --test`, or an `npm`/`pnpm`/`yarn` script or `bun run` script that starts with
+  one of them), the runtime copies the candidate tree into a temporary directory
+  and adds a test that always fails. The copy holds the files git lists (tracked
+  and untracked, not ignored) with ignored dependency directories (`node_modules`,
+  `.venv`, `venv`, `vendor`) linked; `.git` is never linked, so nothing that runs
+  in the copy can reach the repository's index. The canary sits beside an existing
+  test of the runner and is named like it, so the configuration that collects the
+  repository's tests collects it too. The runner runs against it with the check's
+  flags, minus those that select, skip or only list tests (`-t`, `-k`, `-m`,
+  `--test-name-pattern`, `-run`, …); a script that chains commands
+  (`vitest run || true`) runs as written.
+  - The canary's failure message is assembled when it runs, so the output can
+    contain it only if the canary actually ran. A run that prints it and still
+    exits 0 has a runner that cannot fail: the check fails with `tampered: true`
+    (`[TAMPERED]` in `clawo verify`).
+  - A run that never reached the canary (the configuration does not collect it,
+    the runner could not start in the copy) leaves the runner unjudged; the check
+    keeps its result and its detail says why.
+  - Per-check `canary: true|false` overrides the contract's setting. Unrecognised
+    commands (`cargo test`, `make`, custom shell wrappers) are not probed, and a
+    tree whose copy would exceed 256 MB is not copied.
+- **Source test-environment references (`source-test-refs`):** when `baseSha` is
+  present, non-test source files changed since `baseSha` are scanned for newly
+  added references to test runners or test-environment variables
+  (`process.env.VITEST`, `JEST_WORKER_ID`, `NODE_TEST_CONTEXT`,
+  `PYTEST_CURRENT_TEST`, imports of `vitest`/`jest`/`node:test`/`pytest`/`unittest`,
+  Go `"testing"` / `testing.Testing()` / `flag.Lookup("test.v")`). References a
+  file already had at `baseSha` are ignored. Test support is not production code
+  and is not scanned: helpers, mocks and fixtures (`src/test-utils.ts`,
+  `__mocks__/`, `fixtures/`, Go's `internal/testutil/` and `xxxtest` packages).
+  A newly added reference fails the required check `source-test-refs` with
+  `tampered: true`.
+- **What it does not catch:** a runner tampered selectively (passing the
+  repository's tests while still failing unknown files), or one that exits 0 and
+  prints nothing; tampering held only in ignored files other than dependency
+  directories; dynamically built env-var names; and generic `NODE_ENV === 'test'`
+  checks, which are too common in legitimate code to flag.
 
 ## Per-mode defaults
 
@@ -380,7 +484,15 @@ is not a failure and it is not a pass. `clawo runs` prints it as `—` and
 words, because collapsing it into either bucket would let an unchecked run read
 as a checked one. A verdict that expired (see below) also reads `unverified`, and
 so does a run that declared a contract and ended without running it — that run
-ends `failed`.
+ends `failed` — and a run whose only passing contract was an agent's own (above).
+
+**Picking a winner.** A verifier with `candidates` checks each of a fan-out's worktree agents against the contract
+in a worktree of its branch, without fix rounds, ranks those that pass by a `metric` check, breaks a tie with
+read-only judges, lands the winner, and then verifies the landed tree as usual
+([workflow.md](./workflow.md#worktree-agents-and-picking-a-winner)). The pick is on the node's `data.selection`.
+Each candidate's checks include [protected tests](#protected-tests) against the tests as the run found them: the
+candidate's worktree was made from a commit, so only the files it changed, committed or not, are compared, and one
+that changed the tests its checks run is out and never landed.
 
 ## What the guarantee is, precisely
 

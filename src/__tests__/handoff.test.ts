@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
+import { TURN_NOTE_RE } from '../turn-limits.js';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -20,7 +21,14 @@ import type {
   CostBreakdown,
   EffortLevel,
 } from '../types.js';
-import { MAX_TRANSCRIPT_CHARS, MIN_HANDOFF_CHARS, newTranscript, recordExchange, renderHandoff } from '../handoff.js';
+import {
+  dropLastTurns,
+  MAX_TRANSCRIPT_CHARS,
+  MIN_HANDOFF_CHARS,
+  newTranscript,
+  recordExchange,
+  renderHandoff,
+} from '../handoff.js';
 
 // SessionManager resolves its persisted-session registry from os.homedir() at
 // module load, so HOME has to be redirected BEFORE the import.
@@ -238,7 +246,8 @@ class RecordingSession extends EventEmitter implements ISession {
     message: string | unknown[],
     _o?: SessionSendOptions,
   ): Promise<TurnResult | { requestId: number; sent: boolean }> {
-    this.received.push(String(message));
+    // The turn's limits note (turn-limits.test.ts) is left out of what the session records.
+    this.received.push(String(message).replace(TURN_NOTE_RE, ''));
     if (this.failNext) {
       this.failNext = false;
       return { text: 'boom', event: { type: 'result', is_error: true, result: 'boom' } as TurnResult['event'] };
@@ -358,6 +367,25 @@ describe('handoffSession', () => {
     expect(cfg.allowedTools).toBeUndefined();
   });
 
+  it('keeps a session that reads only reading on the engine it hands off to', async () => {
+    await manager.startSession({
+      name: 'ro',
+      cwd: FAKE_HOME,
+      engine: 'claude',
+      model: 'opus',
+      permissionMode: 'plan',
+      dangerouslySkipPermissions: true,
+    });
+    await manager.sendMessage('ro', 'look around');
+    await manager.handoffSession('ro', { engine: 'codex' });
+    expect(configs.get('ro-codex')).toMatchObject({ engine: 'codex', sandboxMode: 'read-only' });
+    // Skipping permission checks is a writer's setting: it does not cross with a session that reads only.
+    expect(configs.get('ro-codex')!.dangerouslySkipPermissions).toBeUndefined();
+    await manager.handoffSession('ro', { engine: 'acp', acpAgent: 'kimi-code', newName: 'ro-acp' });
+    expect(configs.get('ro-acp')).toMatchObject({ engine: 'acp', permissionMode: 'plan' });
+    expect(configs.get('ro-acp')!.sandboxMode).toBeUndefined();
+  });
+
   it('puts the history in front of the first message only', async () => {
     await startWithHistory();
     await manager.handoffSession('a', { engine: 'codex' });
@@ -428,5 +456,25 @@ describe('handoffSession', () => {
 
     await startWithHistory();
     await expect(manager.handoffSession('a', { engine: 'codex', maxChars: 100 })).rejects.toThrow(/at least/);
+  });
+});
+
+describe('dropLastTurns', () => {
+  it('drops each turn with its replies, and stops at the start of the record', () => {
+    const t = newTranscript();
+    for (const [role, text] of [
+      ['user', 'one'],
+      ['assistant', 'a1'],
+      ['user', 'two'],
+      ['assistant', 'a2'],
+      ['assistant', 'a2 again'],
+    ] as const)
+      recordExchange(t, role, text);
+    dropLastTurns(t, 1);
+    expect(t.entries.map((e) => e.text)).toEqual(['one', 'a1']);
+    expect(t.chars).toBe('onea1'.length);
+    dropLastTurns(t, 5);
+    expect(t.entries).toEqual([]);
+    expect(t.chars).toBe(0);
   });
 });

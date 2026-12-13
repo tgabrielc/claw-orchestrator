@@ -16,6 +16,8 @@
  */
 
 import type { Logger } from '../logger.js';
+import { memberSendOptions } from '../member-run.js';
+import type { ModeSpec } from '../modes.js';
 import type { SendOptions, SendResult, SessionConfig, SessionInfo, SessionStats } from '../types.js';
 import type { GoalSession } from './nodes/goal.js';
 import type { ClaudeGoalOpen as GoalSessionOpen } from '../claude-goal-session.js';
@@ -34,10 +36,20 @@ export interface SessionManagerLike {
   /**
    * The goal surface of the session behind `name`, `codex-app` or `claude`.
    * `open` is what the node knows about the thread; Codex keeps that itself.
+   * `native`: the engine's own goal loop rather than clawo's; throws on an
+   * engine that has none.
    */
-  goalSession?(name: string, open?: GoalSessionOpen): GoalSession | undefined;
+  goalSession?(name: string, open?: GoalSessionOpen, opts?: { native?: boolean }): GoalSession | undefined;
   /** Move a Claude session its account refused to the next account in the rotation; true when it moved. */
   rotateClaudeAccount?(name: string): Promise<boolean>;
+  /** Stop the session's turn, or a turn of it still waiting for its workspace. */
+  interruptSession?(name: string): Promise<{ interrupted: boolean }>;
+  /** Sessions that may still start; a `map` node starts no more items at once. Without it, no bound is known. */
+  freeSessionSlots?(): number;
+  /** The swarm a coordinator session leads, live or the last it led (`SwarmRuntime.statusOf`), for the `swarm` node. */
+  swarmStatus?(name: string): Record<string, unknown> | undefined;
+  /** Whether a session of this name is running; a step never takes over one it did not start. */
+  hasSession?(name: string): boolean;
 }
 
 export interface AgentStepArgs {
@@ -48,6 +60,8 @@ export interface AgentStepArgs {
   /** Stamped onto the ledger row so the turn can be traced back to this run. */
   parentRunId?: string;
   timeoutMs?: number;
+  /** When the time the step belongs to runs out (`SendOptions.deadlineAt`): a node's attempt. */
+  deadlineAt?: number;
   /** Leave the session running (a multi-turn node owns its own teardown). */
   keepAlive?: boolean;
   /** Skip startSession — the caller already started this session. */
@@ -59,6 +73,16 @@ export interface AgentStepArgs {
   keepConversation?: boolean;
   /** The turn's text as it streams. */
   onChunk?: (text: string) => void;
+  /** The turn runs as this mode (`AgentBinding.mode`). */
+  mode?: ModeSpec;
+  /** The turn goes through this engine command (`AgentBinding.command`). */
+  command?: string;
+  /**
+   * The attempt's cancel flag: set while the session started (a cancel, the
+   * attempt's timeout), the step stops the session and sends nothing. The stop
+   * asked then found the session still starting, and could not reach it.
+   */
+  signal?: { aborted: boolean };
   logger?: Logger;
 }
 
@@ -69,6 +93,9 @@ export interface AgentStepResult {
   sessionName: string;
   durationMs: number;
   costUsd?: number;
+  /** With `jsonSchema` in the config: the value the session read from the reply, and why there is none. */
+  structuredOutput?: unknown;
+  structuredOutputError?: string;
   /**
    * How `ok` was decided. `counter` means the engine's own verdict moved;
    * `no-throw` means this manager could not report stats and we fell back.
@@ -105,6 +132,11 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
 
   try {
     if (!args.reuseSession) {
+      // A session of this name that is running is someone else's: starting it would hand back that session
+      // as it is (its permissions, not the step's), its turn would be this step's and its stop the step's.
+      if (manager.hasSession?.(sessionName)) {
+        throw new Error(`a session named '${sessionName}' is already running; a step starts a session of its own`);
+      }
       await manager.startSession({
         name: sessionName,
         permissionMode: 'bypassPermissions',
@@ -112,12 +144,15 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
       });
       started = true;
     }
+    if (args.signal?.aborted) throw new Error('cancelled');
 
     const before = statsOf(manager, sessionName);
     const result = await manager.sendMessage(sessionName, prompt, {
       timeout: args.timeoutMs,
+      ...(args.deadlineAt !== undefined ? { deadlineAt: args.deadlineAt } : {}),
       parentRunId: args.parentRunId,
       ...(args.onChunk ? { onChunk: args.onChunk } : {}),
+      ...memberSendOptions(args),
     });
     const after = statsOf(manager, sessionName);
 
@@ -144,6 +179,8 @@ export async function runAgentStep(args: AgentStepArgs): Promise<AgentStepResult
       sessionName,
       durationMs: Date.now() - startedAt,
       costUsd: after && before ? Math.max(0, after.costUsd - before.costUsd) : after?.costUsd,
+      ...(result.structuredOutput !== undefined ? { structuredOutput: result.structuredOutput } : {}),
+      ...(result.structuredOutputError ? { structuredOutputError: result.structuredOutputError } : {}),
       okSource,
     };
   } catch (err) {

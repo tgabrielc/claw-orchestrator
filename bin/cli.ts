@@ -16,10 +16,14 @@ import {
   engineFromFlags,
   sessionBody,
 } from './session-flags.js';
+import { printSendResult, processOutput, streamSessionSend } from './session-send-output.js';
 import { Command } from 'commander';
 import type { GoalArgs } from '../src/kernel/templates/index.js';
+import { MODE_VERBS, modeVerbOf } from '../src/modes.js';
 import { createRequire } from 'node:module';
 import * as fs from 'node:fs';
+import * as http from 'node:http';
+import * as https from 'node:https';
 import * as path from 'node:path';
 import * as os from 'node:os';
 
@@ -61,18 +65,56 @@ function getCliVersion(): string {
 
 // ─── HTTP Client ─────────────────────────────────────────────────────────────
 
+/**
+ * One request to the server: its status and body. Not `fetch`: Node's fetch
+ * gives up on a response whose headers take more than five minutes to come, and
+ * a send is answered when its turn ends, however long that is. The CLI waits as
+ * long as the server takes.
+ */
+function request(
+  url: string,
+  method: string,
+  headers: Record<string, string>,
+  body?: string,
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const lib = u.protocol === 'https:' ? https : http;
+    const req = lib.request(
+      u,
+      { method, headers: body === undefined ? headers : { ...headers, 'Content-Length': Buffer.byteLength(body) } },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }));
+        res.on('error', reject);
+      },
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+/** Errors that mean nothing answers at the server's address. */
+const NO_SERVER = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'EADDRNOTAVAIL']);
+
 async function api(path: string, method = 'GET', body?: unknown): Promise<Record<string, unknown>> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   const token = getAuthToken();
   if (token) headers.Authorization = `Bearer ${token}`;
-  const opts: RequestInit = { method, headers };
-  if (body) opts.body = JSON.stringify(body);
+  const base = getBaseUrl();
+  let resp: { status: number; text: string };
   try {
-    const base = getBaseUrl();
-    const resp = await fetch(`${base}${path}`, opts);
-    return (await resp.json()) as Record<string, unknown>;
+    resp = await request(`${base}${path}`, method, headers, body === undefined ? undefined : JSON.stringify(body));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code && NO_SERVER.has(code)) return { ok: false, error: `Cannot connect to ${base} — is the plugin running?` };
+    return { ok: false, error: `The request to ${base}${path} failed: ${(err as Error).message}` };
+  }
+  try {
+    return JSON.parse(resp.text) as Record<string, unknown>;
   } catch {
-    return { ok: false, error: `Cannot connect to ${getBaseUrl()} — is the plugin running?` };
+    return { ok: false, error: `${base}${path} answered HTTP ${resp.status} with no JSON` };
   }
 }
 
@@ -202,9 +244,9 @@ addSessionFlags(
     program
       .command('session-start [name]')
       .description(
-        'Start a persistent coding session on any engine: -e <engine> or --claude / --codex / --codex-app / --agy / --grok / --opencode / --acp <preset> / --custom <preset>. Without one, the configured default engine (`clawo config`; Claude Code out of the box)',
+        'Start a persistent coding session on any engine: -e <engine> or --claude / --codex / --codex-app / --agy / --grok / --cursor / --opencode / --acp <preset> / --a2a <preset|url> / --custom <preset>. Without one, the configured default engine (`clawo config`; Claude Code out of the box)',
       )
-      .option('-e, --engine <engine>', 'Engine: claude, codex, codex-app, agy, grok, opencode, acp, or custom'),
+      .option('-e, --engine <engine>', 'Engine: claude, codex, codex-app, agy, grok, opencode, acp, a2a, or custom'),
   ),
 ).action(async (name, opts) => {
   let body: Record<string, unknown>;
@@ -227,16 +269,27 @@ program
   .option('--message-file <file>', 'Read the message from a file (for long or dash-leading text)')
   .option('--effort <level>', 'Effort level')
   .option('--plan', 'Plan mode')
+  .option('-m, --model <model>', "The model for this message only; refused on an engine that can't take one per send")
   .option(
     '--image <path>',
-    'Attach an image (PNG, JPEG, GIF, WebP) to the message; repeatable. Claude Code, Codex, codex-app, Grok and OpenCode take images',
+    'Attach an image (PNG, JPEG, GIF, WebP) to the message; repeatable. Claude Code, Codex, codex-app, Grok, OpenCode and Cursor take images',
     collect,
     [],
   )
-  .option('-t, --timeout <ms>', 'Timeout', '300000')
-  // Kept so scripts that pass it still parse: /session/send answers when the
-  // turn ends and has no streamed form.
-  .option('-s, --stream', 'No effect: the reply arrives when the turn ends')
+  .option(
+    '-t, --timeout <ms>',
+    "Timeout (default 1800000; a command that starts long work, such as agy's /boost, and a mode default to their own)",
+  )
+  .option(
+    '--mode <verb[@route]|json>',
+    'Run the message as a mode: boost, teamwork, swarm, workflow, best-of-n, deep-research, review, goal; verb@route picks the route (boost@agy, review@clawo), or JSON with its options',
+  )
+  .option('--command <command>', 'An engine command for this message only, e.g. /boost or /teamwork')
+  .option('--await-background', "Return once the background work the message's turn leaves running has reported back")
+  .option(
+    '-s, --stream',
+    'Print the reply as it is written: text on stdout, tool activity and the executor on stderr (with --json, one JSON line per event)',
+  )
   .option('--json', 'Print the whole result as JSON')
   .action(async (name, messageArg, opts) => {
     const message = opts.messageFile ? fs.readFileSync(opts.messageFile, 'utf-8') : messageArg;
@@ -244,20 +297,459 @@ program
       fail('give a message, or --message-file');
       return;
     }
-    const result = await api('/session/send', 'POST', {
+    let mode: unknown;
+    try {
+      mode = opts.mode === undefined ? undefined : modeFlag(opts.mode as string);
+    } catch (err) {
+      fail((err as Error).message);
+      return;
+    }
+    const body = {
       name,
       message,
       effort: opts.effort,
       plan: opts.plan,
+      ...(opts.model ? { model: opts.model } : {}),
       ...(opts.image.length ? { images: (opts.image as string[]).map((p) => path.resolve(p)) } : {}),
-      timeout: parseInt(opts.timeout),
-    });
+      ...(opts.timeout ? { timeout: parseInt(opts.timeout, 10) } : {}),
+      ...(mode !== undefined ? { mode } : {}),
+      ...(opts.command ? { command: opts.command } : {}),
+      ...(opts.awaitBackground ? { awaitBackground: true } : {}),
+    };
+    if (opts.stream) {
+      const token = getAuthToken();
+      process.exitCode = await streamSessionSend(
+        `${getBaseUrl()}/session/send`,
+        token ? { Authorization: `Bearer ${token}` } : {},
+        body,
+        { json: opts.json },
+        processOutput(),
+      );
+      return;
+    }
+    // An orchestrated session's work goes on stderr, so stdout stays the answer.
+    process.exitCode = printSendResult(await api('/session/send', 'POST', body), { json: opts.json }, processOutput());
+  });
+
+/** A `--mode` value: JSON options, or a verb with its route (`boost@agy`). */
+function modeFlag(raw: string): unknown {
+  const text = raw.trim();
+  if (!text.startsWith('{')) return text;
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    throw new Error(`--mode takes a verb, verb@route or JSON: ${(err as Error).message}`);
+  }
+}
+
+addAgentFlags(
+  addEngineFlags(
+    program
+      .command('mode')
+      .description(
+        "Run a task as a mode on any engine — boost, teamwork, swarm, workflow, best-of-n, deep-research, review or goal: natively where the engine has it, on an engine that has it, or as clawo's own version. Starts a session, runs the task, prints the answer on stdout and the route, agents and cost on stderr, and stops the session",
+      )
+      .argument('<verb>', `The mode: ${MODE_VERBS.join(', ')}; verb@route picks the route (boost@agy)`)
+      .argument('<task>', 'What to do')
+      .option(
+        '-e, --engine <engine[:model]>',
+        'The session engine, optionally with a model; acp:<preset> for an ACP agent (default: the configured default engine)',
+      )
+      .option(
+        '--route <route>',
+        'auto (default), native, clawo, <engine>[:<model>] (another engine that has the mode natively) or acp:<preset>',
+      )
+      .option(
+        '--engines <list>',
+        "Engines for clawo's route, engine[:model] each, comma-separated; roles take them in turn",
+      )
+      .option('--n <n>', 'best-of-n candidates, swarm workers, deep-research breadth (2-8)')
+      .option('--rounds <n>', 'boost improver rounds, teamwork audit rounds (1-5)')
+      .option('--judges <n>', 'review refuters, best-of-n judges (1-5)')
+      .option('--level <level>', 'review level (low, medium, high, xhigh, max)')
+      .option('-c, --check <command>', 'Acceptance check clawo runs itself, e.g. "npm test" (repeatable)', collect, [])
+      .option('--max-budget <usd>', 'Spend cap for the session and everything the mode starts, in USD')
+      .option(
+        '--worktree',
+        "Land the work on a branch of its own (clawo/<runId>) instead of the working tree (clawo's route)",
+      )
+      .option('--timeout-minutes <n>', 'Wall-clock budget (default per mode: boost 60, teamwork 240, review 30, …)')
+      .option('-d, --cwd <dir>', 'Project directory', process.cwd())
+      .option('--json', 'Print the whole result as JSON'),
+    'Start the session on',
+  ),
+  { model: false },
+).action(async (verbArg: string, task: string, opts) => {
+  const [verbName, routeInVerb] = verbArg.split('@', 2);
+  const verb = modeVerbOf(verbName ?? '');
+  if (!verb) return usage(`unknown mode '${verbName}': one of ${MODE_VERBS.join(', ')}`);
+  const fromE = opts.engine ? parseAgentList(opts.engine)[0] : undefined;
+  let picked: ReturnType<typeof engineFromFlags>;
+  try {
+    picked = engineFromFlags({ ...opts, engine: fromE?.engine });
+  } catch (err) {
+    return usage((err as Error).message);
+  }
+  const num = (v: unknown): number | undefined => (v === undefined ? undefined : Number(v));
+  const contract = buildContract(opts.check as string[], undefined);
+  const mode = {
+    verb,
+    ...((opts.route ?? routeInVerb) ? { route: opts.route ?? routeInVerb } : {}),
+    ...(opts.engines
+      ? {
+          engines: String(opts.engines)
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+        }
+      : {}),
+    ...(opts.n !== undefined ? { n: num(opts.n) } : {}),
+    ...(opts.rounds !== undefined ? { rounds: num(opts.rounds) } : {}),
+    ...(opts.judges !== undefined ? { judges: num(opts.judges) } : {}),
+    ...(opts.level ? { level: opts.level } : {}),
+    ...(contract ? { contract } : {}),
+    ...(opts.worktree ? { worktree: true } : {}),
+    ...(opts.timeoutMinutes !== undefined ? { timeoutMinutes: num(opts.timeoutMinutes) } : {}),
+  };
+  const name = `mode-${verb}-${Date.now().toString(36)}`;
+  // Unattended, as solve, fanout, swarm and goal are: the mode's agents run commands (tests, builds)
+  // with nobody there to approve them, unless told otherwise. They go no further than the session.
+  const fields = agentFields(opts);
+  const started = await api('/session/start', 'POST', {
+    name,
+    cwd: path.resolve(opts.cwd),
+    ...picked,
+    ...fields,
+    ...(fields.permissionMode || fields.sandboxMode ? {} : { permissionMode: 'bypassPermissions' }),
+    ...(fromE?.model ? { model: fromE.model } : {}),
+    ...(fromE?.acpAgent && !picked.acpAgent ? { acpAgent: fromE.acpAgent } : {}),
+    ...(fromE?.a2aAgent && !picked.a2aAgent ? { a2aAgent: fromE.a2aAgent } : {}),
+    ...(opts.maxBudget ? { maxBudgetUsd: parseFloat(opts.maxBudget) } : {}),
+    // Kept out of the server's registry only, as a delegate child is: the engine keeps its
+    // conversation. An ephemeral Codex thread runs neither its review nor its goal.
+    skipPersistence: true,
+  });
+  if (!started.ok) return fail(started.error);
+  // Ctrl-C (or a kill) stops the session before the CLI exits, and with it what the mode started
+  // (a child session, a run): the server goes on with a send whose caller is gone otherwise.
+  let stopping: Promise<unknown> | undefined;
+  const stop = (): Promise<unknown> => (stopping ??= api('/session/stop', 'POST', { name }));
+  const onSignal = (signal: NodeJS.Signals): void => {
+    console.error(`[${verb}] ${signal}: stopping session ${name} and what the mode started`);
+    void stop().finally(() => process.exit(signal === 'SIGINT' ? 130 : 143));
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+  try {
+    const r = await api('/session/send', 'POST', { name, message: task, mode });
     if (opts.json) {
-      console.log(JSON.stringify(result));
-      if (!result.ok) process.exitCode = 1;
-    } else if (result.ok) {
-      console.log(result.output);
-    } else fail(result.error);
+      console.log(JSON.stringify(r));
+    } else {
+      const m = r.mode as
+        | {
+            route?: { kind?: string; engine?: string; session?: string; runId?: string; reason?: string };
+            members?: Array<{ name: string; engine: string; model?: string; costUsd: number }>;
+            costUsd?: number;
+            status?: string;
+            verdict?: string;
+            branch?: string;
+            changedFiles?: string[];
+            textPath?: string;
+          }
+        | undefined;
+      if (typeof r.output === 'string' && r.output)
+        process.stdout.write(r.output.endsWith('\n') ? r.output : `${r.output}\n`);
+      if (m) {
+        const where = m.route?.runId ? ` run ${m.route.runId}` : m.route?.session ? ` session ${m.route.session}` : '';
+        console.error(
+          `[${verb}] ${m.route?.kind ?? '?'} on ${m.route?.engine ?? '?'}${where}: ${m.route?.reason ?? ''}`,
+        );
+        for (const a of m.members ?? []) {
+          console.error(`  ${a.name} (${a.engine}${a.model ? `:${a.model}` : ''}) $${a.costUsd.toFixed(4)}`);
+        }
+        console.error(
+          `  ${m.status ?? '?'}, $${(m.costUsd ?? 0).toFixed(4)}${m.verdict ? `, ${m.verdict}` : ''}` +
+            `${m.branch ? `, branch ${m.branch}` : ''}${m.changedFiles?.length ? ` (${m.changedFiles.length} files)` : ''}`,
+        );
+        if (m.textPath) console.error(`  the whole text: ${m.textPath}`);
+      }
+      if (r.ok === false || r.error) console.error(`Failed: ${String(r.error ?? 'the mode did not finish')}`);
+    }
+    if (r.ok === false || r.error) process.exitCode = 1;
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    await stop();
+  }
+});
+
+// ─── delegate ────────────────────────────────────────────────────────────────
+
+/**
+ * The session a `clawo delegate` acts for: the one whose engine runs it, by the endpoint and token
+ * its engine process has. Undefined outside a clawo session: the command goes through the server.
+ */
+function delegateCaller(): { url: string; token: string } | undefined {
+  const url = process.env.CLAWO_MEMBER_URL;
+  const token = process.env.CLAWO_MEMBER_TOKEN;
+  return url && token ? { url, token } : undefined;
+}
+
+/** The longest one call to the session's endpoint waits, as its delegate tools do. */
+const DELEGATE_CALL_WAIT_SECONDS = 55;
+
+/** One delegate call of the session this command acts for. */
+async function delegateCall(
+  caller: { url: string; token: string },
+  tool: string,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  let resp: { status: number; text: string };
+  try {
+    resp = await request(
+      `${caller.url}/${tool}`,
+      'POST',
+      { 'Content-Type': 'application/json', Authorization: `Bearer ${caller.token}` },
+      JSON.stringify(args),
+    );
+  } catch (err) {
+    return { ok: false, error: `the session's endpoint did not answer: ${(err as Error).message}` };
+  }
+  try {
+    return JSON.parse(resp.text) as Record<string, unknown>;
+  } catch {
+    return { ok: false, error: `the session's endpoint answered HTTP ${resp.status} with no JSON` };
+  }
+}
+
+/**
+ * A delegate call that waits up to `wait` seconds in all: the first call, then `delegate_wait`
+ * calls of at most what one call waits, until the task ends or the time is up.
+ */
+async function delegateAndWait(
+  caller: { url: string; token: string },
+  tool: string,
+  args: Record<string, unknown>,
+  wait: number,
+): Promise<Record<string, unknown>> {
+  const until = Date.now() + wait * 1000;
+  const slice = (): number => Math.max(0, Math.min(DELEGATE_CALL_WAIT_SECONDS, Math.ceil((until - Date.now()) / 1000)));
+  let r = await delegateCall(caller, tool, { ...args, waitSeconds: slice() });
+  while (r.ok !== false && r.status === 'running' && typeof r.agent === 'string' && Date.now() < until) {
+    r = await delegateCall(caller, 'delegate_wait', { name: r.agent, waitSeconds: slice() });
+  }
+  return r;
+}
+
+/** A delegate call's result: the reply on stdout, the agent's state on stderr; exit 1 when it failed. */
+function printDelegateResult(r: Record<string, unknown>, json: boolean): void {
+  if (json) console.log(JSON.stringify(r));
+  else if (r.ok === false && r.status === undefined) {
+    console.error(`Failed: ${String(r.error)}`);
+  } else {
+    const reply = typeof r.reply === 'string' ? r.reply : '';
+    if (reply) process.stdout.write(reply.endsWith('\n') ? reply : `${reply}\n`);
+    const what = r.mode ? String(typeof r.mode === 'object' ? (r.mode as { verb?: string }).verb : r.mode) : r.engine;
+    const cost = typeof r.costUsd === 'number' ? ` $${r.costUsd.toFixed(4)}` : '';
+    if (r.status === 'running') {
+      console.error(
+        `[${String(r.agent)}] running (${String(r.runningSeconds ?? 0)}s)${what ? ` — ${String(what)}` : ''}: clawo delegate wait ${String(r.agent)}`,
+      );
+    } else {
+      console.error(
+        `[${String(r.agent)}] ${String(r.status)}${what ? ` — ${String(what)}` : ''}${cost}` +
+          `${r.replyPath ? `, the whole reply: ${String(r.replyPath)}` : ''}`,
+      );
+      if (r.error) console.error(`Failed: ${String(r.error)}`);
+    }
+  }
+  if (r.ok === false) process.exitCode = 1;
+}
+
+/** `engine[:model]`, `acp:<preset>`, `a2a:<preset|url>`, `custom:<preset>`, as `session_start` takes it. */
+function engineBody(spec: string): Record<string, unknown> {
+  const i = spec.indexOf(':');
+  const engine = i < 0 ? spec : spec.slice(0, i);
+  const rest = i < 0 ? undefined : spec.slice(i + 1) || undefined;
+  if (!rest) return { engine };
+  if (engine === 'acp') return { engine, acpAgent: rest };
+  if (engine === 'a2a') return { engine, a2aAgent: rest };
+  if (engine === 'custom') return { engine, customEngine: rest };
+  return { engine, model: rest };
+}
+
+const delegateCmd = program
+  .command('delegate')
+  .description(
+    "Hand a task to another agent and get its result: on an engine, through one of an engine's commands, or as a mode. Run inside a clawo session (its engine's shell), it acts for that session — a child of its own, counted in its tree; elsewhere it runs a session of its own on the server",
+  );
+
+delegateCmd
+  .command('run', { isDefault: true })
+  .description('Delegate a task: clawo delegate [<engine>] "task" [--mode <verb>] [--command /name]')
+  .argument(
+    '[engine]',
+    'The engine: codex, codex:gpt-5.5, claude:opus, agy, acp:<preset>; with --mode it may be left out',
+  )
+  .argument('[task]', 'What the agent should do, complete in itself')
+  .option('--mode <verb[@route]|json>', `Run the task as a mode: ${MODE_VERBS.join(', ')}; verb@route picks the route`)
+  .option('--command <command>', "One of the engine's own commands the task goes through, e.g. /boost")
+  .option('--name <name>', 'A name for the agent, to address it later')
+  .option('--wait <seconds>', 'Inside a session: how long to wait before answering "running" (default 45)')
+  .option('--timeout-minutes <n>', "How long the task may run (default: the command's or the mode's own)")
+  .option('-d, --cwd <dir>', 'Outside a session: the project directory', process.cwd())
+  .option('--json', 'Print the whole result as JSON')
+  .action(async (engineArg: string | undefined, taskArg: string | undefined, opts) => {
+    const task = taskArg ?? engineArg;
+    const engine = taskArg !== undefined ? engineArg : undefined;
+    if (!task) return usage('give the task: clawo delegate [<engine>] "task"');
+    let mode: unknown;
+    try {
+      mode = opts.mode === undefined ? undefined : modeFlag(opts.mode as string);
+    } catch (err) {
+      return usage((err as Error).message);
+    }
+    if (!engine && mode === undefined) return usage('name the engine, or give --mode');
+    const minutes = opts.timeoutMinutes === undefined ? undefined : Number(opts.timeoutMinutes);
+    const caller = delegateCaller();
+    if (caller) {
+      const wait = opts.wait === undefined ? 45 : Math.max(0, Number(opts.wait));
+      const r = await delegateAndWait(
+        caller,
+        'delegate',
+        {
+          task,
+          ...(engine ? { engine } : {}),
+          ...(mode !== undefined ? { mode: typeof mode === 'string' ? mode : JSON.stringify(mode) } : {}),
+          ...(opts.command ? { command: opts.command } : {}),
+          ...(opts.name ? { name: opts.name } : {}),
+          ...(minutes !== undefined ? { timeoutMinutes: minutes } : {}),
+        },
+        wait,
+      );
+      return printDelegateResult(r, !!opts.json);
+    }
+    // Outside a session: a session of its own on the server, kept when it was named.
+    const name = (opts.name as string | undefined) || `delegate-${Date.now().toString(36)}`;
+    const started = await api('/session/start', 'POST', {
+      name,
+      cwd: path.resolve(opts.cwd),
+      ...(engine ? engineBody(engine) : {}),
+      // Out of the registry only, as in `clawo mode`: the engine keeps its conversation.
+      skipPersistence: true,
+    });
+    if (started.ok === false) return fail(started.error);
+    try {
+      const r = await api('/session/send', 'POST', {
+        name,
+        message: task,
+        ...(mode !== undefined ? { mode } : {}),
+        ...(opts.command ? { command: opts.command } : {}),
+        ...(minutes !== undefined ? { timeout: Math.round(minutes * 60_000) } : {}),
+        awaitBackground: true,
+      });
+      if (opts.json) console.log(JSON.stringify(r));
+      else {
+        const out = typeof r.output === 'string' ? r.output : '';
+        if (out) process.stdout.write(out.endsWith('\n') ? out : `${out}\n`);
+        if (r.ok === false || r.error) console.error(`Failed: ${String(r.error ?? 'the task did not finish')}`);
+        else if (opts.name) console.error(`[${name}] done: clawo delegate send ${name} "next task"`);
+      }
+      if (r.ok === false || r.error) process.exitCode = 1;
+    } finally {
+      if (!opts.name) await api('/session/stop', 'POST', { name });
+    }
+  });
+
+delegateCmd
+  .command('wait')
+  .description('Wait for an agent still on its task (inside a session)')
+  .argument('<name>', 'The agent, as delegate named it')
+  .option('--wait <seconds>', 'How long to wait before answering "running" again (default 45)')
+  .option('--json', 'Print the whole result as JSON')
+  .action(async (name: string, opts) => {
+    const caller = delegateCaller();
+    if (!caller) {
+      return usage(
+        'nothing to wait for: outside a session, clawo delegate waits for its task itself (clawo session-status shows a session)',
+      );
+    }
+    const wait = opts.wait === undefined ? 45 : Math.max(0, Number(opts.wait));
+    printDelegateResult(await delegateAndWait(caller, 'delegate_wait', { name }, wait), !!opts.json);
+  });
+
+delegateCmd
+  .command('send')
+  .description('Give an agent its next task, in the same conversation')
+  .argument('<name>', 'The agent, as delegate named it (outside a session: its session)')
+  .argument('<message>', 'The next task')
+  .option('--command <command>', "One of the engine's own commands the task goes through")
+  .option('--wait <seconds>', 'Inside a session: how long to wait before answering "running" (default 45)')
+  .option('--json', 'Print the whole result as JSON')
+  .action(async (name: string, message: string, opts) => {
+    const caller = delegateCaller();
+    if (caller) {
+      const wait = opts.wait === undefined ? 45 : Math.max(0, Number(opts.wait));
+      const r = await delegateAndWait(
+        caller,
+        'delegate_send',
+        { name, message, ...(opts.command ? { command: opts.command } : {}) },
+        wait,
+      );
+      return printDelegateResult(r, !!opts.json);
+    }
+    const r = await api('/session/send', 'POST', {
+      name,
+      message,
+      ...(opts.command ? { command: opts.command } : {}),
+      awaitBackground: true,
+    });
+    if (opts.json) console.log(JSON.stringify(r));
+    else {
+      const out = typeof r.output === 'string' ? r.output : '';
+      if (out) process.stdout.write(out.endsWith('\n') ? out : `${out}\n`);
+      if (r.ok === false || r.error) console.error(`Failed: ${String(r.error ?? 'the task did not finish')}`);
+    }
+    if (r.ok === false || r.error) process.exitCode = 1;
+  });
+
+delegateCmd
+  .command('list')
+  .description('The agents this session delegated to (outside a session: the sessions on the server)')
+  .option('--json', 'Print the whole result as JSON')
+  .action(async (opts) => {
+    const caller = delegateCaller();
+    const r = caller ? await delegateCall(caller, 'delegate_list', {}) : await api('/session/list');
+    if (r.ok === false) return fail(r.error);
+    if (opts.json) return console.log(JSON.stringify(r));
+    if (caller) {
+      const agents = (r.agents ?? []) as Array<Record<string, unknown>>;
+      if (!agents.length) console.log('No agents.');
+      for (const a of agents) {
+        const what = a.mode ? String(a.mode) : `${String(a.engine)}${a.model ? `:${String(a.model)}` : ''}`;
+        const where = a.runId ? `run ${String(a.runId)}` : `session ${String(a.session)}`;
+        console.log(
+          `  ${String(a.agent)} — ${what}, ${String(a.status)}, $${Number(a.costUsd ?? 0).toFixed(4)} (${where})`,
+        );
+      }
+      return;
+    }
+    const sessions = (r.sessions ?? []) as Array<{ name: string; model?: string; cwd: string }>;
+    if (!sessions.length) console.log('No active sessions.');
+    for (const s of sessions) console.log(`  ${s.name} — ${s.model || 'default'} (${s.cwd})`);
+  });
+
+delegateCmd
+  .command('stop')
+  .description('Stop an agent and its conversation, or cancel a run (outside a session: stop the session)')
+  .argument('<name>', 'The agent, as delegate named it (outside a session: its session)')
+  .action(async (name: string) => {
+    const caller = delegateCaller();
+    const r = caller
+      ? await delegateCall(caller, 'delegate_stop', { name })
+      : await api('/session/stop', 'POST', { name });
+    if (r.ok === false) return fail(r.error);
+    console.log(`'${name}' stopped.`);
   });
 
 program
@@ -341,7 +833,9 @@ program
       console.log(
         p.acp
           ? `    use:   clawo session-start my-session -e acp --acp-agent ${p.id}`
-          : `    use:   clawo session-start my-session -e custom --custom-engine ${p.id}`,
+          : p.a2a
+            ? `    use:   clawo session-start my-session --a2a ${p.id}`
+            : `    use:   clawo session-start my-session -e custom --custom-engine ${p.id}`,
       );
       console.log('');
     }
@@ -411,6 +905,10 @@ program
   .option('--parent <id>', 'Filter by council / fanout / autoloop / workflow run id')
   .option('--verified', 'Only turns whose acceptance contract passed')
   .option('--refuted', 'Only turns whose acceptance contract failed')
+  .option(
+    '--limited <kind>',
+    'Only turns a limit stopped: usage or rate (the engine refused it), budget (stopped at a maxBudgetUsd)',
+  )
   .option('--json', 'Emit raw JSON instead of a table')
   .action(async (opts) => {
     if (opts.by) {
@@ -448,6 +946,7 @@ program
     if (opts.parent) params.set('parent', opts.parent);
     if (opts.verified) params.set('verified', 'true');
     if (opts.refuted) params.set('verified', 'false');
+    if (opts.limited) params.set('limited', opts.limited);
     const r = await api(`/runs?${params.toString()}`);
     if (!r.ok) {
       fail(r.error);
@@ -490,8 +989,207 @@ program
   .option('--summary <text>', 'Custom summary')
   .action(async (name, opts) => {
     const r = await api('/session/compact', 'POST', { name, summary: opts.summary });
-    if (r.ok) console.log('Compacted.');
-    else fail(r.error);
+    if (!r.ok) return fail(r.error ?? r.note ?? 'not compacted');
+    const tokens =
+      typeof r.preTokens === 'number' && typeof r.postTokens === 'number'
+        ? ` ${r.preTokens} → ${r.postTokens} tokens.`
+        : '';
+    console.log(`Compacted.${tokens}${r.note ? ` ${String(r.note)}` : ''}`);
+  });
+
+/** Call a plugin tool on the server; print its failure and return undefined when it failed. */
+async function callTool(tool: string, params: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
+  const r = await api(`/tool/${tool}`, 'POST', params);
+  if (r.ok === false) return void fail(r);
+  const result = (r.result ?? {}) as Record<string, unknown>;
+  if (result.ok === false) return void fail(result.error ?? result.note ?? result.text ?? 'failed');
+  return result;
+}
+
+program
+  .command('session-command <name> [command] [args...]')
+  .description(
+    "List a session's engine commands (no command), or run one: slash commands, skills, custom commands, engine RPCs",
+  )
+  .option('-t, --timeout <ms>', 'Timeout for a command that starts a turn')
+  .option('--json', 'Print the whole result as JSON')
+  .action(async (name: string, command: string | undefined, args: string[], opts) => {
+    const params = command
+      ? {
+          name,
+          action: 'run',
+          command,
+          ...(args.length ? { args: args.join(' ') } : {}),
+          ...(opts.timeout ? { timeout: parseInt(opts.timeout, 10) } : {}),
+        }
+      : { name, action: 'list' };
+    const r = await callTool('session_command', params);
+    if (!r) return;
+    if (opts.json) return console.log(JSON.stringify(r));
+    if (command) return console.log(String(r.text ?? ''));
+    const commands = (r.commands ?? []) as Array<{
+      name: string;
+      source: string;
+      description?: string;
+      startsTurn: boolean;
+      needsHuman?: boolean;
+    }>;
+    if (!commands.length) return console.log('No commands.');
+    const tagsOf = (c: (typeof commands)[number]) =>
+      [c.source, c.startsTurn ? 'turn' : 'info', ...(c.needsHuman ? ['needs a person'] : [])].join(', ');
+    // As wide as the longest name, up to a cap: one very long name only widens its own line.
+    const nameWidth = Math.min(32, Math.max(...commands.map((c) => c.name.length)));
+    const tagWidth = Math.max(...commands.map((c) => tagsOf(c).length));
+    for (const c of commands) {
+      // One line per command: an engine's description can span several.
+      const description = (c.description ?? '').replace(/\s+/g, ' ').trim();
+      console.log(`  /${c.name.padEnd(nameWidth)}  ${tagsOf(c).padEnd(tagWidth)}  ${description}`);
+    }
+  });
+
+program
+  .command('quota [engine]')
+  .description(
+    "How much of an engine account's usage quota is left: one engine, a session's, or every engine clawo can read",
+  )
+  .option('--session <name>', 'The quota of the account this session runs under')
+  .option('--json', 'Print the whole result as JSON')
+  .action(async (engine: string | undefined, opts) => {
+    const r = await callTool('engine_quota', {
+      ...(engine ? { engine } : {}),
+      ...(opts.session ? { name: opts.session } : {}),
+    });
+    if (!r) return;
+    if (opts.json) return console.log(JSON.stringify(r));
+    type Window = { name: string; usedPercent?: number; remainingPercent?: number; resetsAt?: string };
+    const quotas = (r.quotas ?? []) as Array<{ engine: string; plan?: string; source: string; windows: Window[] }>;
+    for (const q of quotas) {
+      console.log(`${q.engine}${q.plan ? ` (${q.plan})` : ''} — from ${q.source}`);
+      for (const w of q.windows) {
+        const left =
+          typeof w.remainingPercent === 'number'
+            ? `${w.remainingPercent}% left`
+            : typeof w.usedPercent === 'number'
+              ? `${w.usedPercent}% used`
+              : '';
+        console.log(`  ${w.name.padEnd(20)} ${left.padEnd(12)} ${w.resetsAt ? `resets ${w.resetsAt}` : ''}`);
+      }
+    }
+    for (const u of (r.unavailable ?? []) as Array<{ engine: string; reason: string }>) {
+      console.log(`${u.engine} — unavailable: ${u.reason}`);
+    }
+    if (!quotas.length && !((r.unavailable as unknown[]) ?? []).length) console.log('No engine has a quota reader.');
+  });
+
+program
+  .command('capabilities [engine]')
+  .description(
+    "What each engine can do and how — the engine's own way, or clawo's fallback — read from the engine wrappers",
+  )
+  .option('--session <name>', 'What this live session can do')
+  .option('--json', 'Print the whole result as JSON')
+  .action(async (engine: string | undefined, opts) => {
+    const r = await callTool('engine_capabilities', {
+      ...(engine ? { engine } : {}),
+      ...(opts.session ? { name: opts.session } : {}),
+    });
+    if (!r) return;
+    if (opts.json) return console.log(JSON.stringify(r));
+    const yes = (b: unknown) => (b ? 'yes' : 'no');
+    // An ACP agent described without a live session: what it adds to stdio is in its own mcpCapabilities.
+    // What the engine generates itself: images, videos, or none.
+    const mediaLine = (c: Record<string, unknown>): string => {
+      const m = c.media as { images?: string; videos?: string } | undefined;
+      const kinds = [...(m?.images ? ['images'] : []), ...(m?.videos ? ['videos'] : [])];
+      return kinds.length ? kinds.join(', ') : 'none';
+    };
+    // Where each mode runs with route auto: natively, on another engine that has it, or clawo's version.
+    const modesLine = (c: Record<string, unknown>): string => {
+      const modes = (c.modes ?? {}) as Record<string, { route: string; engine: string; verified?: boolean }>;
+      const parts = Object.entries(modes).map(([verb, r]) =>
+        r.route === 'native'
+          ? `${verb} native${r.verified === false ? ' (not verified)' : ''}`
+          : r.route === 'source'
+            ? `${verb} → ${r.engine}`
+            : `${verb} clawo`,
+      );
+      return parts.length ? parts.join(', ') : 'none';
+    };
+    const mcpLine = (c: Record<string, unknown>): string => {
+      const t = (c.mcpServers as string[] | undefined) ?? [];
+      if (!t.length) return 'no';
+      return c.engine === 'acp' && c.source === 'engine'
+        ? `${t.join(', ')}, and what the agent declares`
+        : t.join(', ');
+    };
+    for (const c of (r.engines ?? []) as Array<Record<string, unknown>>) {
+      const title = [
+        String(c.engine),
+        c.variant ? `(${String(c.variant)})` : '',
+        c.version ? String(c.version) : '',
+        c.session ? `— session ${String(c.session)}` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const rewind = (c.rewind as string[] | undefined)?.length ? (c.rewind as string[]).join(', ') : 'no';
+      const rows: Array<[string, string]> = [
+        ['conversation', yes(c.conversation)],
+        ['commands', `${String(c.commands)}${c.commandList ? ', listed' : ''}`],
+        ['quota', yes(c.quota)],
+        ['aside', String(c.aside)],
+        ['rewind', rewind],
+        ['compact', String(c.compact)],
+        ['structured output', String(c.structuredOutput)],
+        ['plan per send', String(c.plan)],
+        ['model per send', yes(c.perSendModel)],
+        ['live switch', `model ${yes(c.liveModelSwitch)}, effort ${yes(c.liveEffortSwitch)}`],
+        ['images', yes(c.images)],
+        ['generates', mediaLine(c)],
+        ['native goal', yes(c.nativeGoal)],
+        ['mid-turn steering', yes(c.midTurnSteering)],
+        ['resume / fork', `${yes(c.resume)} / ${yes(c.fork)}`],
+        ['read-only', c.readOnly ? String(c.readOnly) : 'refused or not enforced'],
+        ['context breakdown', yes(c.contextBreakdown)],
+        ['MCP servers', mcpLine(c)],
+        ['modes', modesLine(c)],
+        ['delegates by', ((c.delegationChannels as string[] | undefined) ?? []).join(', ') || 'none'],
+      ];
+      console.log(title);
+      for (const [k, v] of rows) console.log(`  ${k.padEnd(18)} ${v}`);
+    }
+  });
+
+program
+  .command('session-aside <name> <question>')
+  .description('Ask a session a side question, answered from its context without adding to its conversation')
+  .option('-t, --timeout <ms>', 'Timeout')
+  .action(async (name: string, question: string, opts) => {
+    const r = await callTool('session_aside', {
+      name,
+      question,
+      ...(opts.timeout ? { timeout: parseInt(opts.timeout, 10) } : {}),
+    });
+    if (r) console.log(String(r.text ?? ''));
+  });
+
+program
+  .command('session-rewind <name>')
+  .description(
+    "Rewind a session's conversation by turns, or to a message; --files restores the files too, where the engine can",
+  )
+  .option('--turns <n>', 'Turns to drop from the end')
+  .option('--message-id <id>', "Go back to this message (the engine's id) instead")
+  .option('--files', 'Restore the files the dropped turns changed, too')
+  .action(async (name: string, opts) => {
+    const r = await callTool('session_rewind', {
+      name,
+      ...(opts.turns !== undefined ? { turns: Number(opts.turns) } : {}),
+      ...(opts.messageId ? { messageId: opts.messageId } : {}),
+      ...(opts.files ? { files: true } : {}),
+    });
+    if (!r) return;
+    const removed = typeof r.turnsRemoved === 'number' ? ` ${r.turnsRemoved} turn(s) dropped.` : '';
+    console.log(`Rewound.${removed}${r.filesRestored ? ' Files restored.' : ''}${r.note ? ` ${String(r.note)}` : ''}`);
   });
 
 // Agent management
@@ -651,6 +1349,7 @@ program
     '--contract <file>',
     'resume: the run contract as you hold it now; a difference is recorded as drift, never applied',
   )
+  .option('--comment <text>', 'approve: posted with the answer on the run forum, and handed to the next agent')
   .option('--json', 'Raw JSON output')
   .action(async (action: string, runId: string | undefined, text: string | undefined, opts) => {
     if (action === 'list') {
@@ -663,12 +1362,21 @@ program
       if (opts.json) return console.log(JSON.stringify(r.runs, null, 2));
       const runs = r.runs as Array<Record<string, string>>;
       if (runs.length === 0) return console.log('No workflow runs recorded.');
+      let detached = false;
       for (const run of runs) {
         // Three outcomes, printed as three things: `unverified` is not a
         // failure, it means no contract was declared and nothing checked it.
         const mark = run.outcome === 'verified' ? 'verified' : run.outcome === 'refuted' ? 'REFUTED' : 'unchecked';
+        // A run no process holds reads `running` on its record; the star says it is waiting, not working.
+        const state = (run as Record<string, unknown>).detached ? `${run.state}*` : String(run.state);
+        if (state !== String(run.state)) detached = true;
         console.log(
-          `${run.runId.padEnd(26)} ${String(run.workflow).padEnd(12)} ${String(run.state).padEnd(15)} ${mark.padEnd(10)} ${run.createdAt}`,
+          `${run.runId.padEnd(26)} ${String(run.workflow).padEnd(12)} ${state.padEnd(15)} ${mark.padEnd(10)} ${run.createdAt}`,
+        );
+      }
+      if (detached) {
+        console.log(
+          '* no process is running it: `clawo workflow resume <runId>` continues it, `clawo workflow cancel <runId>` ends it',
         );
       }
       return;
@@ -687,7 +1395,7 @@ program
       if (run.error) console.log(`error: ${String(run.error)}`);
       // Execution, resumes and verification, reported apart.
       const { runReport } = await import('../src/kernel/projections.js');
-      const report = runReport(run as never);
+      const report = runReport(run as never, { detached: r.detached === true });
       const v = report.verification;
       console.log(
         `execution ${report.execution}  ·  resumed ${report.resume.count}x  ·  verification ${v.outcome}` +
@@ -705,10 +1413,12 @@ program
         const g = node.kind === 'goal' ? (node.data as Record<string, unknown> | undefined) : undefined;
         if (g) {
           const err = g.lastError as { code?: string; message?: string } | undefined;
+          const moves = (g.failovers as Array<{ from: string; to: string; at: string }> | undefined) ?? [];
           console.log(
             `    goal ${String(g.status)}  ${String(g.tokensUsed)} tokens  ${String(g.timeUsedSeconds)}s  ` +
               `resumes ${String(g.resumes)}  thread ${String(g.threadId)}` +
-              (err ? `\n    last error: ${err.code ?? err.message}` : ''),
+              (err ? `\n    last error: ${err.code ?? err.message}` : '') +
+              moves.map((m) => `\n    usage limit: ${m.from} -> ${m.to} at ${m.at}`).join(''),
           );
         }
       }
@@ -738,7 +1448,10 @@ program
 
     if (action === 'approve') {
       const approved = text !== 'reject' && text !== 'false' && text !== 'no';
-      const r = await api(`/workflow/${encodeURIComponent(runId)}/approve`, 'POST', { approved });
+      const r = await api(`/workflow/${encodeURIComponent(runId)}/approve`, 'POST', {
+        approved,
+        ...(opts.comment ? { comment: String(opts.comment) } : {}),
+      });
       if (!r.ok) return fail(r);
       console.log(r.answered ? `Gate ${approved ? 'approved' : 'rejected'}.` : 'No gate is waiting on this run.');
       return;
@@ -765,12 +1478,13 @@ program
 
 // ─── solve / fanout — start a built-in workflow from the terminal ───────────
 
-type AgentBindingArg = { name: string; engine?: string; model?: string; acpAgent?: string };
+type AgentBindingArg = { name: string; engine?: string; model?: string; acpAgent?: string; a2aAgent?: string };
 
 /**
  * `claude`, `codex:gpt-6.1-sol` → an agent binding. Names are made unique. For
- * `acp` the part after the colon names the agent rather than a model —
- * `acp:kimi-code` — because an ACP agent picks its own model.
+ * `acp` and `a2a` the part after the colon names the agent rather than a model —
+ * `acp:kimi-code`, `a2a:https://agent.example.com` — because such an agent picks
+ * its own model.
  */
 function parseAgentList(list: string, seen = new Map<string, number>()): AgentBindingArg[] {
   return list
@@ -782,8 +1496,11 @@ function parseAgentList(list: string, seen = new Map<string, number>()): AgentBi
       const engine = i === -1 ? item : item.slice(0, i);
       const rest = i === -1 ? undefined : item.slice(i + 1) || undefined;
       const acpAgent = engine === 'acp' ? rest : undefined;
-      const model = engine === 'acp' ? undefined : rest;
-      const base = acpAgent ?? engine;
+      const a2aAgent = engine === 'a2a' ? rest : undefined;
+      const model = engine === 'acp' || engine === 'a2a' ? undefined : rest;
+      // An agent given by URL is named after its host.
+      const a2aName = a2aAgent && /^https?:\/\//i.test(a2aAgent) ? new URL(a2aAgent).host.replace(/:/g, '-') : a2aAgent;
+      const base = acpAgent ?? a2aName ?? engine;
       const n = (seen.get(base) ?? 0) + 1;
       seen.set(base, n);
       return {
@@ -791,7 +1508,39 @@ function parseAgentList(list: string, seen = new Map<string, number>()): AgentBi
         engine,
         ...(model ? { model } : {}),
         ...(acpAgent ? { acpAgent } : {}),
+        ...(a2aAgent ? { a2aAgent } : {}),
       };
+    });
+}
+
+/**
+ * An agent list whose agents may each run their turn as a mode or through an engine command, as
+ * `fanout_start`'s agents take `mode` and `command`: `engine[:model]+<mode>` (`codex+review`,
+ * `agy+boost@native`) or `engine[:model]+/<command>` (`agy+/teamwork`). Throws on a mode it cannot read.
+ */
+function parseAgentListWithModes(list: string): Array<AgentBindingArg & { mode?: string; command?: string }> {
+  const seen = new Map<string, number>();
+  return list
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((item) => {
+      const at = item.lastIndexOf('+');
+      const tail = at > 0 ? item.slice(at + 1).trim() : '';
+      const verbOf = (t: string) => modeVerbOf(t.split('@', 1)[0] ?? '');
+      // An A2A agent's URL may hold a '+' of its own: there, only a command or a mode's verb after one is split off.
+      const how = tail && (tail.startsWith('/') || verbOf(tail) || !/^a2a:/i.test(item)) ? tail : undefined;
+      const agent = parseAgentList(how ? item.slice(0, at) : item, seen)[0];
+      if (!agent) throw new Error(`'${item}' names no engine`);
+      if (!how) return agent;
+      if (how.startsWith('/')) {
+        if (!how.slice(1).trim()) throw new Error(`'${item}': a command after '+' needs a name, e.g. agy+/boost`);
+        return { ...agent, command: how };
+      }
+      if (!verbOf(how)) {
+        throw new Error(`'${item}': unknown mode '${how.split('@', 1)[0]}': one of ${MODE_VERBS.join(', ')}`);
+      }
+      return { ...agent, mode: how };
     });
 }
 
@@ -810,6 +1559,11 @@ async function enginesKnown(agents: AgentBindingArg[]): Promise<boolean> {
   }
   if (agents.some((a) => a.engine === 'acp' && !a.acpAgent)) {
     console.error('Error: engine acp needs the agent: write acp:<preset>, e.g. acp:kimi-code (see `clawo engines`)');
+    process.exitCode = 1;
+    return false;
+  }
+  if (agents.some((a) => a.engine === 'a2a' && !a.a2aAgent)) {
+    console.error('Error: engine a2a needs the agent: write a2a:<preset|url>, e.g. a2a:https://agent.example.com');
     process.exitCode = 1;
     return false;
   }
@@ -1030,8 +1784,14 @@ addAgentFlags(
     .option('--grok', 'Implement with Grok')
     .option('--opencode', 'Implement with OpenCode')
     .option('--acp <preset>', 'Implement with an ACP agent preset')
-    .option('--scouts <list>', 'Comma-separated triage agents, engine[:model] each (default: the implementer)')
-    .option('--reviewers <list>', 'Comma-separated reviewers, engine[:model] each')
+    .option(
+      '--scouts <list>',
+      'Comma-separated triage agents, engine[:model] each, +<mode> or +/<command> to run a turn as one (default: the implementer)',
+    )
+    .option(
+      '--reviewers <list>',
+      'Comma-separated reviewers, engine[:model] each, +<mode> or +/<command> to run a turn as one (codex+review)',
+    )
     .option(
       '-c, --check <command>',
       'Acceptance check the runtime runs itself, e.g. "npm test" (repeatable)',
@@ -1056,6 +1816,10 @@ addAgentFlags(
     )
     .option('--max-budget <usd>', 'Spend cap for the whole run in USD; it fails when reached')
     .option('--human-gate', 'Wait for `clawo workflow approve` before writing anything')
+    .option(
+      '--forum',
+      "Put the run's agents on a shared forum: they post findings and ASKs and read each other's while they work (read-only agents post through their reply)",
+    )
     .option('--cwd <dir>', 'Project directory', process.cwd())
     .option('-w, --wait', 'Follow the run until it ends; exit 1 unless it completes')
     .option('--json', 'Machine-readable output'),
@@ -1077,13 +1841,20 @@ addAgentFlags(
     ...(picked.engine ? { engine: picked.engine } : {}),
     ...(fromE?.model ? { model: fromE.model } : {}),
     ...((picked.acpAgent ?? fromE?.acpAgent) ? { acpAgent: picked.acpAgent ?? fromE?.acpAgent } : {}),
+    ...((picked.a2aAgent ?? fromE?.a2aAgent) ? { a2aAgent: picked.a2aAgent ?? fromE?.a2aAgent } : {}),
     ...fields,
   };
   // Scouts default to the implementer, less what an agent of a fan-out has no field for.
   const { appendSystemPrompt: _ignored, ...scoutFields } = implementer;
   void _ignored;
-  const scouts = opts.scouts ? parseAgentList(opts.scouts) : [scoutFields];
-  const reviewers = opts.reviewers ? parseAgentList(opts.reviewers) : undefined;
+  let scouts: AgentBindingArg[];
+  let reviewers: AgentBindingArg[] | undefined;
+  try {
+    scouts = opts.scouts ? parseAgentListWithModes(opts.scouts) : [scoutFields];
+    reviewers = opts.reviewers ? parseAgentListWithModes(opts.reviewers) : undefined;
+  } catch (err) {
+    return usage((err as Error).message);
+  }
   if (!(await enginesKnown([implementer, ...scouts, ...(reviewers ?? [])]))) return;
   const cwd = path.resolve(opts.cwd);
   const spec = solveWorkflow({
@@ -1096,6 +1867,7 @@ addAgentFlags(
     maxRepairs: Math.max(0, parseInt(opts.maxRepairs, 10) || 0),
     ...(opts.isolate ? { isolation: 'worktree' as const } : {}),
     ...(opts.maxBudget ? { maxBudgetUsd: parseFloat(opts.maxBudget) } : {}),
+    ...(opts.forum ? { forum: true } : {}),
   });
   await startWorkflow(spec, cwd, buildContract(opts.check, opts.contract, undefined, opts), opts);
 });
@@ -1107,7 +1879,7 @@ addAgentFlags(
     .argument('<task>', 'The prompt every agent gets')
     .option(
       '-e, --engines <list>',
-      'Comma-separated agents, engine[:model] each; acp:<preset> for an ACP agent (default: the configured default engine and codex)',
+      "Comma-separated agents, engine[:model] each; acp:<preset> for an ACP agent, a2a:<preset|url> for an A2A agent; +<mode> runs an agent's turn as a mode (codex+review, agy+boost@native), +/<command> through an engine command (agy+/teamwork) (default: the configured default engine and codex)",
     )
     .option('--claude', 'Add a Claude Code agent')
     .option('--codex', 'Add a Codex agent')
@@ -1116,6 +1888,7 @@ addAgentFlags(
     .option('--grok', 'Add a Grok agent')
     .option('--opencode', 'Add an OpenCode agent')
     .option('--acp <preset>', 'Add an ACP agent (repeatable)', collect, [])
+    .option('--a2a <agent>', 'Add an A2A agent, a preset id or its URL (repeatable)', collect, [])
     .option('--max-budget <usd>', 'Spend cap for the whole run in USD; it fails when reached')
     .option('-s, --synthesize', 'Merge the answers in a final pass (needs two or more agents)')
     .option(
@@ -1123,6 +1896,10 @@ addAgentFlags(
       "Give the agents a shared forum: they post findings and ASKs and read each other's while they work (read-only agents post through their reply)",
     )
     .option('--agent-timeout <minutes>', 'How long each agent may run (default 30)')
+    .option(
+      '--workspace-lock <mode>',
+      'serialize (default): writable agents in one directory take turns; off: they run in parallel too',
+    )
     .option('-c, --check <command>', 'Acceptance check the runtime runs afterwards (repeatable)', collect, [])
     .option('--contract <file>', 'Acceptance contract JSON file (merged with --check)')
     .option(
@@ -1148,13 +1925,20 @@ addAgentFlags(
       (e) => opts[e.replace(/-([a-z])/g, (_: string, c: string) => c.toUpperCase())],
     ),
     ...(opts.acp as string[]).map((p) => `acp:${p}`),
+    ...(opts.a2a as string[]).map((p) => `a2a:${p}`),
   ];
   if (picks.length === 0) {
     const { defaultEngine } = await import('../src/clawo-config.js');
     const first = defaultEngine();
     picks.push(first, first === 'codex' ? 'claude' : 'codex');
   }
-  const agents = parseAgentList(picks.join(',')).map((a) => ({ ...a, ...agentFields(opts) }));
+  let parsed: ReturnType<typeof parseAgentListWithModes>;
+  try {
+    parsed = parseAgentListWithModes(picks.join(','));
+  } catch (err) {
+    return usage((err as Error).message);
+  }
+  const agents = parsed.map((a) => ({ ...a, ...agentFields(opts) }));
   if (!agents.length) {
     console.error('Error: --engines needs at least one engine');
     process.exitCode = 1;
@@ -1171,6 +1955,7 @@ addAgentFlags(
     agentTimeoutMs,
     ...(opts.maxBudget ? { maxBudgetUsd: parseFloat(opts.maxBudget) } : {}),
     ...(opts.forum ? { forum: true } : {}),
+    ...(opts.workspaceLock ? { workspaceLock: opts.workspaceLock as 'serialize' | 'off' } : {}),
   });
   const runId = await startWorkflow(spec, cwd, buildContract(opts.check, opts.contract, undefined, opts), opts);
   if (!runId || !opts.wait || opts.json) return;
@@ -1186,6 +1971,130 @@ addAgentFlags(
   if (files.length) console.log(`\nSaved:\n${files.join('\n')}`);
 });
 
+// ─── swarm ───────────────────────────────────────────────────────────────────
+
+const swarmCmd = program
+  .command('swarm')
+  .description(
+    'A swarm: a coordinator on one engine adds workers on any engines, which work on one task and talk on one board',
+  );
+
+addAgentFlags(
+  addEngineFlags(
+    swarmCmd
+      .command('run', { isDefault: true })
+      .description('Run a task as a swarm, unattended, and follow its board until it ends (exit 0 when done)')
+      .argument('<task>', 'What the swarm is to do'),
+    'Run the coordinator on',
+  ),
+  { appendSystemPrompt: false },
+)
+  .option('--name <name>', "The coordinator's session name (default: swarm-<time>)")
+  .option('--engines <list>', 'Engines the workers may run on, comma-separated (engine or engine:model; default: any)')
+  .option('--max-workers <n>', 'Workers at a time (default 4, at most 16)')
+  .option('--max-turns <n>', 'Turns of every member together before the swarm ends (default 200)')
+  .option('--turn-timeout <minutes>', 'How long one turn of a member may run (default 30)')
+  .option('--budget <usd>', 'Spend cap for the whole swarm in USD (default 10)', '10')
+  .option('--timeout <minutes>', 'Give up following after this long; the swarm goes on (default: until it ends)')
+  .option('--cwd <dir>', 'Project directory', process.cwd())
+  .option('--json', 'Print the final status as JSON')
+  .action(async (task: string, opts) => {
+    let engine: ReturnType<typeof engineFromFlags>;
+    try {
+      engine = engineFromFlags(opts);
+    } catch (err) {
+      fail((err as Error).message);
+      return;
+    }
+    const name = (opts.name as string | undefined) || `swarm-${Date.now().toString(36)}`;
+    const swarm: Record<string, unknown> = { unattended: true };
+    if (opts.engines)
+      swarm.engines = String(opts.engines)
+        .split(',')
+        .map((e) => e.trim())
+        .filter(Boolean);
+    if (opts.maxWorkers) swarm.maxWorkers = parseInt(opts.maxWorkers, 10);
+    if (opts.maxTurns) swarm.maxTurns = parseInt(opts.maxTurns, 10);
+    if (opts.turnTimeout) swarm.turnTimeoutMs = Math.round(parseFloat(opts.turnTimeout) * 60_000);
+    // Unattended: its members run commands (tests, commits) with nobody there to approve them, unless told otherwise.
+    const fields = agentFields(opts);
+    const started = await api('/session/start', 'POST', {
+      name,
+      cwd: path.resolve(opts.cwd),
+      ...engine,
+      ...fields,
+      ...(fields.permissionMode || fields.sandboxMode ? {} : { permissionMode: 'bypassPermissions' }),
+      swarm,
+      maxBudgetUsd: parseFloat(opts.budget),
+    });
+    if (started.ok === false) return fail(started);
+    if (!opts.json) console.error(`swarm coordinator: ${name}`);
+    // The coordinator's first turn, sent while the board is followed: it answers when that turn ends.
+    let sendDone = false;
+    const send = api('/session/send', 'POST', { name, message: task, timeout: 30 * 60_000 }).then((r) => {
+      sendDone = true;
+      if (r.ok === false) console.error(`The coordinator's first turn failed: ${String(r.error)}`);
+      return r;
+    });
+    const deadline = opts.timeout ? Date.now() + parseFloat(opts.timeout) * 60_000 : Infinity;
+    let since: string | undefined;
+    let status: Record<string, unknown> | undefined;
+    for (;;) {
+      const board = await api(`/swarm/board?name=${encodeURIComponent(name)}${since ? `&since=${since}` : ''}`);
+      for (const p of (board.posts as Array<{ id: string; from: string; to: string[]; body: string }>) ?? []) {
+        since = p.id;
+        if (!opts.json) console.log(`\n${p.id} ${p.from} → ${p.to.length ? p.to.join(', ') : '(board)'}\n${p.body}`);
+      }
+      const s = await api(`/swarm/status?name=${encodeURIComponent(name)}`);
+      status = s.swarm as Record<string, unknown> | undefined;
+      const state = status?.state as string | undefined;
+      if (state && ['done', 'stalled', 'failed', 'budget', 'stopped'].includes(state) && sendDone) break;
+      if (Date.now() > deadline) {
+        console.error(`Stopped following after ${opts.timeout} minutes; the swarm goes on: clawo swarm status ${name}`);
+        process.exitCode = 1;
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+    await send;
+    if (opts.json) console.log(JSON.stringify(status, null, 2));
+    else {
+      const ended = status?.state as string;
+      console.error(
+        `\nswarm ${String(status?.id)} ${ended}${status?.summary ? `: ${String(status.summary)}` : status?.reason ? `: ${String(status.reason)}` : ''}`,
+      );
+    }
+    if (status?.state !== 'done') process.exitCode = 1;
+  });
+
+swarmCmd
+  .command('status')
+  .description("A coordinator's swarm: state, members, turns")
+  .argument('<name>', "The coordinator's session")
+  .action(async (name: string) => {
+    const r = await api(`/swarm/status?name=${encodeURIComponent(name)}`);
+    if (r.ok === false) return fail(r);
+    console.log(JSON.stringify(r.swarm, null, 2));
+  });
+
+swarmCmd
+  .command('board')
+  .description("A coordinator's swarm board, oldest first")
+  .argument('<name>', "The coordinator's session")
+  .option('--since <postId>', 'Only the posts after this one (p00012)')
+  .option('--json', 'Machine-readable output')
+  .action(async (name: string, opts) => {
+    const r = await api(
+      `/swarm/board?name=${encodeURIComponent(name)}${opts.since ? `&since=${encodeURIComponent(opts.since)}` : ''}`,
+    );
+    if (r.ok === false) return fail(r);
+    const posts = (r.posts as Array<{ id: string; ts: string; from: string; to: string[]; body: string }>) ?? [];
+    if (opts.json) console.log(JSON.stringify(posts, null, 2));
+    else
+      for (const p of posts)
+        console.log(`${p.id} ${p.ts} ${p.from} → ${p.to.length ? p.to.join(', ') : '(board)'}\n${p.body}\n`);
+  });
+
 addEngineFlags(program.command('goal'), 'Run the goal on')
   .description(
     'Run a goal on one thread (any engine but custom), then have the runtime check it: goal → verify → repair',
@@ -1194,7 +2103,7 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
   .option('--objective-file <file>', 'Read the objective from a file')
   .option(
     '-e, --engine <engine>',
-    'Who runs the goal: claude | codex | agy | grok | opencode | acp (default: the configured default engine)',
+    'Who runs the goal: claude | codex | codex-app | agy | grok | cursor | opencode | acp | a2a (codex and codex-app both run a codex app-server thread; default: the configured default engine)',
   )
   .option('-m, --model <model>', "Model (default: the engine's own)")
   .option('--effort <level>', 'Reasoning effort')
@@ -1214,6 +2123,16 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
     "Start on this existing thread (a codex thread, a claude session, another engine's conversation id): its goal is replaced, its history kept",
   )
   .option('--token-budget <n>', 'Tokens the goal may spend before it stops as budgetLimited')
+  .option(
+    '--native-goal',
+    "Run the engine's own goal loop instead of clawo's turn loop: agy, grok, cursor and OpenCode 2 have one (Claude Code and Codex run their own either way)",
+  )
+  .option(
+    '--fallback <engine>',
+    'An engine the goal goes on on when it stops on a usage limit, e.g. codex, agy:gemini-4-neon, acp:<preset>; repeatable, tried in order',
+    collect,
+    [],
+  )
   .option('--goal-timeout <minutes>', 'Wall-clock budget for one goal pass (default: none)')
   .option('-c, --check <command>', 'Acceptance check the runtime runs after the goal (repeatable)', collect, [])
   .option('--check-timeout <minutes>', 'Timeout for each --check (default 10)')
@@ -1234,6 +2153,10 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
   )
   .option('--max-budget <usd>', 'Spend cap for the whole run in USD; it fails when reached')
   .option('--max-repairs <n>', 'Times a red verdict sends the goal back to the same thread', '1')
+  .option(
+    '--forum',
+    "Put the goal on the run's forum: it reads the posts for it and posts its findings and ASKs while it works",
+  )
   .option('--cwd <dir>', 'Project directory', process.cwd())
   .option('-w, --wait', 'Follow the run until it ends; exit 1 unless it completes')
   .option('--json', 'Machine-readable output')
@@ -1242,8 +2165,9 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
     const { GOAL_OBJECTIVE_MAX_CHARS } = await import('../src/kernel/nodes/goal.js');
     let engine: string | undefined;
     let acpAgent: string | undefined;
+    let a2aAgent: string | undefined;
     try {
-      ({ engine, acpAgent } = engineFromFlags(opts));
+      ({ engine, acpAgent, a2aAgent } = engineFromFlags(opts));
     } catch (err) {
       fail((err as Error).message);
       return;
@@ -1251,7 +2175,7 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
     // With none given the goal carries no engine, and the server gives it the
     // configured default when the run starts (refused there if no goal runs on it).
     if (engine === 'codex-app') engine = 'codex';
-    const goalEngines = ['claude', 'codex', 'agy', 'grok', 'opencode', 'cursor', 'acp'];
+    const goalEngines = ['claude', 'codex', 'agy', 'grok', 'opencode', 'cursor', 'acp', 'a2a'];
     if (engine !== undefined && !goalEngines.includes(engine)) {
       console.error(`Error: a goal runs on ${goalEngines.join(', ')}, not ${engine}`);
       process.exitCode = 1;
@@ -1280,6 +2204,7 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
       contract: contract as never,
       engine: engine as GoalArgs['engine'],
       ...(acpAgent ? { acpAgent } : {}),
+      ...(a2aAgent ? { a2aAgent } : {}),
       model: opts.model,
       effort: opts.effort,
       sandboxMode: opts.sandbox,
@@ -1287,12 +2212,14 @@ addEngineFlags(program.command('goal'), 'Run the goal on')
       launcher: opts.launcher.length ? opts.launcher : undefined,
       threadId: opts.thread,
       tokenBudget: opts.tokenBudget ? parseInt(opts.tokenBudget, 10) : undefined,
+      ...(opts.nativeGoal ? { nativeGoal: true } : {}),
+      ...(opts.fallback.length ? { fallbackEngines: opts.fallback as string[] } : {}),
       goalTimeoutMs: minutes(opts.goalTimeout),
       maxRepairs: Math.max(0, parseInt(opts.maxRepairs, 10) || 0),
       ...(opts.isolate ? { isolation: 'worktree' as const } : {}),
       ...(opts.maxBudget ? { maxBudgetUsd: parseFloat(opts.maxBudget) } : {}),
     });
-    await startWorkflow(spec, cwd, contract, opts);
+    await startWorkflow(opts.forum ? { ...spec, forum: true } : spec, cwd, contract, opts);
   });
 
 program
@@ -1347,7 +2274,7 @@ program
   .command('forum')
   .description('Post to and read a workflow run forum (agents), or show one and its metrics')
   .argument('<action>', 'post | list | read | show | metrics')
-  .argument('[id]', 'Post id for `read`; run id for `show` and `metrics`')
+  .argument('[id]', 'Post id for `read`; run id (or fm-… forum id) for `show` and `metrics`')
   .option('--dir <dir>', 'The forum spool (given to each agent in its brief)')
   .option('--as <name>', 'Your name on the forum')
   .option('--title <title>', 'Post title, starting with a tag: WIN, FAIL, ASK, FIX, DONE or INFO')
@@ -1364,9 +2291,12 @@ program
         const { posts, events } = forum.forumSnapshot(id);
         if (opts.json) return console.log(JSON.stringify({ posts, events }, null, 2));
         if (posts.length === 0) return console.log('No posts.');
-        return console.log(posts.map((p) => forum.formatPost(p)).join('\n\n────────\n\n'));
+        // A reserved name the forum's ledger does not vouch for is shown as unverified.
+        return console.log(posts.map((p) => forum.formatPost(p, forum.authorLabel(id, p))).join('\n\n────────\n\n'));
       }
       if (!opts.dir || !opts.as) return usage('--dir and --as are required (they are in your forum brief)');
+      if (forum.isReservedForumName(opts.as))
+        return fail(`--as ${opts.as}: that name is reserved for the orchestrator`);
       // What a push would have carried, for an engine that takes nothing mid-turn:
       // shown ahead of whatever the agent asked for, once.
       if (action === 'post' || action === 'list' || action === 'read') {
@@ -1395,6 +2325,248 @@ program
       return usage(`unknown forum action '${action}'`);
     } catch (err) {
       return fail((err as Error).message);
+    }
+  });
+
+// ─── Messages between agents (the standing forum) ────────────────────────────
+
+const msg = program
+  .command('msg')
+  .description(
+    'Messages between agents on the standing forum: run by an agent — a clawo session, or Claude Code, Codex or Antigravity in a tmux pane',
+  );
+
+/**
+ * Who runs this `clawo msg` command. `scriptAs`: the `--as` label of `msg send`, used only when no
+ * agent runs it (a monitor, a cron job); an agent is always itself.
+ */
+async function msgCaller(scriptAs?: string) {
+  const { resolveCaller, scriptCaller } = await import('../src/messaging/cli.js');
+  let caller: Awaited<ReturnType<typeof resolveCaller>>;
+  try {
+    caller = await resolveCaller();
+    if (caller && scriptAs)
+      process.stderr.write(`clawo msg: --as ${scriptAs} is for scripts; you are ${caller.name}\n`);
+    if (!caller && scriptAs) return scriptCaller(scriptAs);
+  } catch (err) {
+    fail((err as Error).message);
+    process.exit(1);
+  }
+  if (!caller) {
+    fail(
+      'clawo msg is run by an agent: a clawo session, or Claude Code, Codex or Antigravity in a tmux pane. A script sends with `clawo msg send --as <its name> <to> <text>`; an orchestrator uses session_send_to or team_send.',
+    );
+    process.exit(1);
+  }
+  // What waits for a terminal agent is shown first, once: its pull, whatever else reaches it.
+  const waiting = await caller!.takeWaiting();
+  if (waiting) process.stdout.write(`${waiting}\n\n`);
+  return caller!;
+}
+
+async function messageText(parts: string[]): Promise<string> {
+  if (parts.length === 1 && parts[0] === '-') {
+    const chunks: Buffer[] = [];
+    for await (const c of process.stdin) chunks.push(c as Buffer);
+    return Buffer.concat(chunks).toString('utf8');
+  }
+  return parts.join(' ');
+}
+
+msg
+  .command('send')
+  .description(
+    'Send a message: the last argument is the text ("-" reads it from stdin), the ones before it who it is for',
+  )
+  .argument('<to-and-text...>', 'recipients, then the text')
+  .option('--summary <text>', 'A one-line summary')
+  .option('--re <ids...>', 'The messages this answers (pNNNNN)')
+  .option(
+    '--as <name>',
+    "A script's name, when no agent runs the command (a monitor, a cron job): its message is marked as a script's and takes no answer. An agent is always itself",
+  )
+  .option('--json', 'JSON output')
+  .action(async (args: string[], opts) => {
+    if (args.length < 2) return usage('clawo msg send <name...> <text>');
+    const text = await messageText(args.slice(-1));
+    if (!text.trim()) return usage('the message is empty');
+    const caller = await msgCaller(opts.as);
+    try {
+      const r = await caller.send({ to: args.slice(0, -1), text, summary: opts.summary, re: opts.re });
+      if (opts.json) return console.log(JSON.stringify(r));
+      console.log(
+        `sent ${r.id}${r.delivered.length ? `; handed to ${r.delivered.join(', ')}` : ''}${r.queued.length ? `; waits for ${r.queued.join(', ')} (handed over as soon as they can take it)` : ''}`,
+      );
+    } catch (err) {
+      fail((err as Error).message);
+    }
+  });
+
+msg
+  .command('reply')
+  .description('Answer a message you received')
+  .argument('<id>', 'The message (pNNNNN)')
+  .argument('<text...>', 'The answer ("-" reads it from stdin)')
+  .option('--json', 'JSON output')
+  .action(async (id: string, parts: string[], opts) => {
+    const text = await messageText(parts);
+    if (!text.trim()) return usage('the answer is empty');
+    const caller = await msgCaller();
+    try {
+      const r = await caller.reply(id, text);
+      if (opts.json) return console.log(JSON.stringify(r));
+      console.log(`sent ${r.id}${r.queued.length ? `; waits for ${r.queued.join(', ')}` : ''}`);
+    } catch (err) {
+      fail((err as Error).message);
+    }
+  });
+
+msg
+  .command('inbox')
+  .description('The messages sent to you: those not handed to you yet, or --all')
+  .option('--all', 'Every message, handed or not')
+  .option('--json', 'JSON output')
+  .action(async (opts) => {
+    const caller = await msgCaller();
+    const list = await caller.inbox(!!opts.all);
+    if (opts.json) return console.log(JSON.stringify(list, null, 2));
+    if (!list.length) return console.log(opts.all ? 'No messages.' : 'Nothing new.');
+    for (const m of list) {
+      console.log(
+        `${m.id} ${m.from}${m.kind !== 'message' ? ` (${m.kind})` : ''}: ${m.summary ?? m.text.split('\n')[0].slice(0, 100)}`,
+      );
+    }
+  });
+
+msg
+  .command('read')
+  .description('One message in full')
+  .argument('<id>', 'The message (pNNNNN)')
+  .option('--json', 'JSON output')
+  .action(async (id: string, opts) => {
+    const caller = await msgCaller();
+    try {
+      const m = await caller.read(id);
+      if (opts.json) return console.log(JSON.stringify(m, null, 2));
+      const { formatMessage } = await import('../src/messaging/cli.js');
+      console.log(formatMessage(m));
+    } catch (err) {
+      fail((err as Error).message);
+    }
+  });
+
+msg
+  .command('who')
+  .description('Who is on the standing forum: kind, engine or agent, idle or busy, messages waiting')
+  .option('--json', 'JSON output')
+  .action(async (opts) => {
+    const caller = await msgCaller();
+    const members = await caller.who();
+    if (opts.json) return console.log(JSON.stringify({ you: caller.name, members }, null, 2));
+    console.log(`You are ${caller.name}.`);
+    for (const m of members.filter((x) => x.state !== 'absent' || x.pending > 0)) {
+      const what =
+        m.kind === 'tty'
+          ? `${m.agent ?? 'agent'} in ${m.where ?? 'a terminal'}`
+          : m.kind === 'remote'
+            ? 'remote agent'
+            : `${m.engine ?? 'session'}${m.local ? '' : ''}`;
+      console.log(`- ${m.name}: ${what}, ${m.state}${m.pending ? `, ${m.pending} waiting` : ''}`);
+    }
+  });
+
+msg
+  .command('deliver')
+  .description(
+    'Deliver to terminal agents until nothing has waited for them for a while (started by clawo msg when no clawo process does)',
+  )
+  .option('--idle <seconds>', 'Stop after this long with nothing waiting', '300')
+  .action(async (opts) => {
+    const { runDeliverer } = await import('../src/messaging/cli.js');
+    await runDeliverer({ idleMs: Number(opts.idle) * 1000 });
+  });
+
+program
+  .command('tty')
+  .description(
+    'Type into an interactive agent in a tmux pane, by the same rules as message delivery: only into an empty box nobody is typing in',
+  )
+  .argument('<action>', 'type | state')
+  .requiredOption('--pane <target>', 'A tmux target: pane (%12), window, session, or session:window')
+  .argument('[text...]', 'What to type (type); a command such as /compact is typed as one')
+  .option('--wait <seconds>', 'How long to wait for the box to be free', '30')
+  .action(async (action: string, words: string[], opts) => {
+    const tty = await import('../src/messaging/tty.js');
+    const info = await tty.paneInfo(opts.pane);
+    if (!info) return fail(`no tmux pane ${opts.pane}`);
+    if (action === 'state') {
+      const box = await tty.boxState(info.pane);
+      const quiet = await tty.keysQuiet(info.pane);
+      return console.log(JSON.stringify({ pane: info.pane, box, quiet }));
+    }
+    if (action !== 'type') return usage('clawo tty type | state --pane <target>');
+    const text = words.join(' ');
+    if (!text.trim()) return usage('nothing to type');
+    const deadline = Date.now() + Number(opts.wait) * 1000;
+    for (;;) {
+      if ((await tty.boxState(info.pane)) === 'empty' && (await tty.keysQuiet(info.pane))) break;
+      if (Date.now() > deadline) return fail(`the box of ${info.pane} was not free for ${opts.wait}s; nothing typed`);
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    const r = await tty.typeText(info.pane, text);
+    if (r !== 'sent') return fail(`typing into ${info.pane}: ${r}`);
+    console.log(`typed into ${info.pane}`);
+  });
+
+program
+  .command('hook')
+  .description("clawo's engine hook (run by the clawo-hook shim; the engine's payload on stdin)")
+  .argument('<engine>', 'agy | codex')
+  .argument('<event>', 'pre | stop (agy); prompt | post | stop (codex)')
+  .action(async (engine: string, event: string) => {
+    const { hookCommand } = await import('../src/messaging/cli.js');
+    const chunks: Buffer[] = [];
+    for await (const c of process.stdin) chunks.push(c as Buffer);
+    const out =
+      (engine === 'agy' || engine === 'codex') && ['pre', 'stop', 'prompt', 'post'].includes(event)
+        ? await hookCommand(engine, event as 'pre' | 'stop' | 'prompt' | 'post', Buffer.concat(chunks).toString('utf8'))
+        : '{}';
+    process.stdout.write(`${out}\n`);
+  });
+
+program
+  .command('hooks')
+  .description("Install clawo's engine hooks for agy and Codex, so agents get messages without anything typed")
+  .argument('<action>', 'install | uninstall | status')
+  .action(async (action: string) => {
+    const hooks = await import('../src/messaging/hooks.js');
+    try {
+      if (action === 'install') {
+        const r = await hooks.installHooks();
+        console.log(`shim: ${r.shim}`);
+        console.log(`agy: ${r.agy} (PreInvocation, Stop)`);
+        console.log(
+          `codex: ${r.codex} (UserPromptSubmit, PostToolUse, Stop)${r.trusted.length ? `; trusted: ${r.trusted.join(', ')}` : ''}`,
+        );
+        console.log(`the files as they were: ${r.backup}`);
+        console.log('An agy or Codex already running takes the hooks when it starts again.');
+        return;
+      }
+      if (action === 'uninstall') {
+        const r = hooks.uninstallHooks();
+        return console.log(`removed clawo's hooks; the files as they were: ${r.backup}`);
+      }
+      if (action === 'status') {
+        const st = hooks.hooksStatus();
+        console.log(
+          `shim: ${st.shim ? 'installed' : 'missing'}${st.idleMs !== undefined ? ` (${st.idleMs.toFixed(1)} ms with nothing to do)` : ''}`,
+        );
+        console.log(`agy: ${st.agy ? 'registered' : 'not registered'}`);
+        return console.log(`codex: ${st.codex ? 'registered' : 'not registered'}`);
+      }
+      return usage('clawo hooks install | uninstall | status');
+    } catch (err) {
+      fail((err as Error).message);
     }
   });
 

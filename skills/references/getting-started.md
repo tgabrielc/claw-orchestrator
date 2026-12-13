@@ -78,7 +78,7 @@ await manager.stopSession('backend-fix');
 - **Grok Build CLI** — see `x.ai/cli` (optional, for the `grok` engine)
 - **Cursor Agent CLI** — `curl https://cursor.com/install -fsS | bash` (optional, for the `cursor` engine)
 - **OpenCode CLI** — `npm install -g @opencode/cli` for OpenCode 2, or `npm install -g opencode-ai` for OpenCode 1.x (optional, for the `opencode` engine; both are supported). Both install `opencode`, so remove one before installing the other; OpenCode 2 migrates the 1.x session database in place, and V1 plugins do not run on V2
-- **An ACP agent** — optional, for the `acp` engine: any agent that serves the Agent Client Protocol on stdio, such as Kimi Code (`kimi acp`), dsh (`dsh --profile acp`) or `opencode acp`
+- **An ACP agent** — optional, for the `acp` engine: any agent that serves the Agent Client Protocol on stdio, such as Kimi Code (`kimi acp`), Qwen Code (`qwen --acp`), Qoder (`qodercli --acp`), CodeBuddy (`codebuddy --acp`), TRAE CLI (`traecli acp serve`), MiniMax Code (`mcode acp`), dsh (`dsh --profile acp`) or `opencode acp`
 
 Tested versions of each engine are in the [README](../../README.md#engine-compatibility).
 
@@ -222,7 +222,7 @@ In plugin mode, in `~/.openclaw/openclaw.json`:
 - [Verification](./verification.md) — acceptance contracts the runtime checks itself
 - [Observability](./observability.md) — the run ledger and spend caps
 - [Dashboard](./dashboard.md) — the browser UI served at `/dashboard`
-- [Tools Reference](./tools.md) — complete tool API reference (81 tools)
+- [Tools Reference](./tools.md) — complete tool API reference (89 tools)
 - [CLI Reference](./cli.md) — command-line interface
 - [MCP Server](./mcp.md) — expose the tools to any MCP host
 - [ACP Agent](./acp.md) — run the orchestrator as an Agent Client Protocol agent

@@ -8,7 +8,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SessionConfig, StreamEvent } from '../types.js';
@@ -30,10 +30,23 @@ function createMockStream() {
 }
 
 class MockProcess extends EventEmitter {
-  pid = 12345;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  pid = 2_147_483_647;
   killed = false;
   exitCode: number | null = null;
-  stdin = { write: vi.fn(), end: vi.fn(), on: vi.fn() };
+  /** Each control request written to stdin is answered with success, as the CLI does. */
+  stdin = {
+    write: vi.fn((line: string) => {
+      const msg = JSON.parse(String(line).trim()) as { type?: string; request_id?: string };
+      if (msg.type === 'control_request') {
+        const reply = { type: 'control_response', response: { subtype: 'success', request_id: msg.request_id } };
+        queueMicrotask(() => this.stdout.emit('data', Buffer.from(JSON.stringify(reply) + '\n')));
+      }
+      return true;
+    }),
+    end: vi.fn(),
+    on: vi.fn(),
+  };
   stdout = createMockStream();
   stderr = createMockStream();
   unref = vi.fn();
@@ -51,6 +64,7 @@ vi.mock('../engine-spawn.js', () => ({
     mockProc = new MockProcess();
     return mockProc;
   }),
+  killEngineTree: vi.fn(() => Promise.resolve()),
 }));
 
 // Must import after mocks
@@ -129,6 +143,15 @@ describe('PersistentClaudeSession', () => {
       const startPromise = session.start();
       mockProc.emit('close', 1);
       await expect(startPromise).rejects.toThrow(/exited prematurely/);
+    });
+
+    it('lets the engine spawner choose platform-specific detachment', async () => {
+      const { spawnEngine } = await import('../engine-spawn.js');
+      const startPromise = session.start();
+      emitInitEvent(mockProc);
+      await startPromise;
+
+      expect(vi.mocked(spawnEngine).mock.lastCall?.[2]).not.toHaveProperty('detached');
     });
 
     it('assembles correct CLI args with model', async () => {
@@ -535,6 +558,96 @@ describe('PersistentClaudeSession', () => {
       expect(await argvFor({ strictMcpConfig: false })).not.toContain('--strict-mcp-config');
     });
 
+    // Measured on 2.1.332: an inline --mcp-config loads the server, and with
+    // --permission-prompts none its tool is denied unless an allow rule names it.
+    it('gives mcpServers as one --mcp-config file of the session own beside the mcpConfig files, and approves their tools', async () => {
+      const mcpServers = { probe: { command: 'node', args: ['s.mjs'], env: { PROBE_KEY: 'k1' } } };
+      const argv = await argvFor({ mcpConfig: '/x/mcp.json', mcpServers, allowedTools: ['Read'] });
+      const [given, file] = valuesOf(argv, '--mcp-config');
+      expect(given).toBe('/x/mcp.json');
+      // The server's env is in an owner-only file, never in the arguments.
+      expect(argv.join(' ')).not.toContain('k1');
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({
+        mcpServers: { probe: { type: 'stdio', command: 'node', args: ['s.mjs'], env: { PROBE_KEY: 'k1' } } },
+      });
+      session.stop();
+      expect(existsSync(file)).toBe(false);
+      expect(valuesOf(argv, '--allowed-tools')).toEqual(['Read,mcp__probe']);
+      expect(await argvFor({ mcpServers, disallowedTools: ['mcp__probe'] })).not.toContain('--allowed-tools');
+      session.stop();
+      expect(await argvFor({})).not.toContain('--mcp-config');
+    });
+
+    // No one stops a session whose start failed, and a process that ended reads the file no more.
+    it('removes the mcpServers file when the process ends or the start fails, not only at stop', async () => {
+      const { spawnEngine: spawn } = await import('../engine-spawn.js');
+      const mcpServers = { probe: { command: 'node', env: { PROBE_KEY: 'k1' } } };
+      const fileOf = () => valuesOf(vi.mocked(spawn).mock.calls.at(-1)![1] as string[], '--mcp-config')[0];
+
+      // Ended after the start.
+      await argvFor({ mcpServers });
+      const ended = fileOf();
+      expect(existsSync(ended)).toBe(true);
+      mockProc.emit('close', 1);
+      expect(existsSync(ended)).toBe(false);
+
+      // Exited before it was ready.
+      session = new PersistentClaudeSession(makeConfig({ mcpServers }));
+      const early = session.start();
+      const exited = fileOf();
+      mockProc.emit('close', 1);
+      await expect(early).rejects.toThrow(/exited prematurely/);
+      expect(existsSync(exited)).toBe(false);
+
+      // Failed with no close to follow.
+      session = new PersistentClaudeSession(makeConfig({ mcpServers }));
+      const failing = session.start();
+      const failed = fileOf();
+      mockProc.emit('error', new Error('readline broke'));
+      await expect(failing).rejects.toThrow(/readline broke/);
+      expect(existsSync(failed)).toBe(false);
+
+      // Refused by the OS before any process ran (an argument with a NUL byte).
+      vi.mocked(spawn).mockImplementationOnce(() => {
+        throw new TypeError("The argument 'args[3]' must be a string without null bytes");
+      });
+      session = new PersistentClaudeSession(makeConfig({ mcpServers }));
+      await expect(session.start()).rejects.toThrow(/null bytes/);
+      expect(existsSync(fileOf())).toBe(false);
+    });
+
+    // Under dontAsk Claude Code runs a tool an allow rule names, writing or not: an
+    // orchestrated session's planner held to reading that way gets no MCP tool approved.
+    it('approves no MCP tool for an orchestrated session’s planner under dontAsk, unless allowedTools names it', async () => {
+      const mcpServers = { probe: { command: 'node', args: ['s.mjs'] } };
+      const executor = { engine: 'codex' as const };
+      const planner = await argvFor({ mcpServers, executor, permissionMode: 'dontAsk' });
+      expect(valuesOf(planner, '--permission-mode')).toEqual(['dontAsk']);
+      expect(planner).toContain('--mcp-config');
+      expect(planner).not.toContain('--allowed-tools');
+      session.stop();
+      const named = await argvFor({ mcpServers, executor, permissionMode: 'dontAsk', allowedTools: ['mcp__probe'] });
+      expect(valuesOf(named, '--allowed-tools')).toEqual(['mcp__probe']);
+      session.stop();
+      // A planner that may write, and a session under dontAsk that is no planner, are approved as before.
+      const writer = await argvFor({ mcpServers, executor, permissionMode: 'acceptEdits' });
+      expect(valuesOf(writer, '--allowed-tools')).toEqual(['mcp__probe']);
+      session.stop();
+      expect(valuesOf(await argvFor({ mcpServers, permissionMode: 'dontAsk' }), '--allowed-tools')).toEqual([
+        'mcp__probe',
+      ]);
+      session.stop();
+      // clawo's delegation tools stay approved: a planner's agents are read-only.
+      const delegating = await argvFor({
+        mcpServers: { ...mcpServers, 'clawo-delegate': { command: 'node', args: ['d.mjs'] } },
+        executor,
+        permissionMode: 'dontAsk',
+      });
+      expect(valuesOf(delegating, '--allowed-tools')).toEqual(['mcp__clawo-delegate']);
+      session.stop();
+    });
+
     it('passes the setting sources comma-joined, and an empty list as an empty value', async () => {
       expect(valuesOf(await argvFor({ settingSources: ['project', 'local'] }), '--setting-sources')).toEqual([
         'project,local',
@@ -685,11 +798,64 @@ describe('PersistentClaudeSession', () => {
       });
       expect(seen).toEqual([call('toolu_1', 'echo one'), call('toolu_2', 'exit 3')]);
       expect(results).toEqual([
-        { id: 'toolu_1', tool_use_id: 'toolu_1', status: 'ok', output: 'one', is_error: false },
-        { id: 'toolu_2', tool_use_id: 'toolu_2', status: 'error', output: 'Exit code 3', is_error: true },
+        { id: 'toolu_1', tool_use_id: 'toolu_1', status: 'ok', output: 'one', content: 'one', is_error: false },
+        { id: 'toolu_2', tool_use_id: 'toolu_2', status: 'error', output: 'Exit code 3', content: 'Exit code 3', is_error: true },
       ]);
       expect(session.stats.toolErrors).toBe(1);
       expect(session.stats.turnsSucceeded).toBe(1);
+    });
+
+    // Each assistant message streams its own text, with nothing between it and the last one.
+    it("starts each assistant message's text on a paragraph of its own in a send's stream", async () => {
+      const texts: string[] = [];
+      const waiting = session.send('two messages', {
+        waitForComplete: true,
+        timeout: 60_000,
+        callbacks: { onText: (t) => texts.push(t) },
+      });
+      const delta = (text: string) => ({
+        type: 'stream_event',
+        event: { type: 'content_block_delta', delta: { type: 'text_delta', text } },
+      });
+      for (const event of [
+        { type: 'stream_event', event: { type: 'message_start' } },
+        delta('Looking'),
+        delta('.'),
+        { type: 'stream_event', event: { type: 'message_start' } },
+        delta('Done.'),
+        { type: 'result', subtype: 'success', result: 'Done.' },
+      ]) {
+        mockProc.stdout.emit('data', Buffer.from(JSON.stringify(event) + '\n'));
+      }
+      await waiting;
+      expect(texts).toEqual(['Looking', '.', '\n\nDone.']);
+    });
+
+    // Claude Code returns a tool's result inside the next user message, not as an event of its own.
+    it("hands a send's stream each tool result, by the id of its call", async () => {
+      const uses: unknown[] = [];
+      const results: unknown[] = [];
+      const waiting = session.send('run two commands', {
+        waitForComplete: true,
+        timeout: 60_000,
+        callbacks: { onToolUse: (e) => uses.push(e), onToolResult: (e) => results.push(e) },
+      });
+      for (const event of twoToolTurn.slice(1)) {
+        mockProc.stdout.emit('data', Buffer.from(JSON.stringify(event) + '\n'));
+      }
+      await waiting;
+      expect(uses).toHaveLength(2);
+      expect(results).toEqual([
+        { id: 'toolu_1', tool_use_id: 'toolu_1', status: 'ok', output: 'one', is_error: false, content: 'one' },
+        {
+          id: 'toolu_2',
+          tool_use_id: 'toolu_2',
+          status: 'error',
+          output: 'Exit code 3',
+          is_error: true,
+          content: 'Exit code 3',
+        },
+      ]);
     });
 
     it('does not hand a waiting send the reply of a turn it did not send', async () => {
@@ -1173,18 +1339,23 @@ describe('PersistentClaudeSession', () => {
       expect(payload.message.content[0].text).toBe('hello');
     });
 
-    it('prepends ultrathink for high effort', async () => {
+    // `ultrathink` raises nothing on 2.1.332 (init: ultrathink_available false);
+    // the effort setting is what the CLI reads.
+    it('sets a per-send effort in the CLI, not as an ultrathink prefix', async () => {
       await session.send('test', { effort: 'high' });
-      const written = mockProc.stdin.write.mock.calls.at(-1)![0] as string;
-      const payload = JSON.parse(written.trim());
-      expect(payload.message.content[0].text).toContain('ultrathink');
+      const lines = mockProc.stdin.write.mock.calls.map((c) => JSON.parse(String(c[0]).trim()));
+      expect(lines.at(-2)).toMatchObject({
+        type: 'control_request',
+        request: { subtype: 'apply_flag_settings', settings: { effortLevel: 'high' } },
+      });
+      expect(lines.at(-1).message.content[0].text).toBe('test');
     });
 
-    it('prepends planning instruction for plan mode', async () => {
+    it('prepends the planning instruction and runs the turn in plan mode', async () => {
       await session.send('test', { plan: true });
-      const written = mockProc.stdin.write.mock.calls.at(-1)![0] as string;
-      const payload = JSON.parse(written.trim());
-      expect(payload.message.content[0].text).toMatch(/^\[Planning Mode\]/);
+      const lines = mockProc.stdin.write.mock.calls.map((c) => JSON.parse(String(c[0]).trim()));
+      expect(lines.at(-2)).toMatchObject({ request: { subtype: 'set_permission_mode', mode: 'plan' } });
+      expect(lines.at(-1).message.content[0].text).toMatch(/^\[Planning Mode\]/);
     });
 
     it('returns requestId when not waiting', async () => {
@@ -1217,7 +1388,7 @@ describe('PersistentClaudeSession', () => {
       ]);
       expect(content).toHaveLength(5);
       expect(content[4].type).toBe('text');
-      expect(content[4].text).toMatch(/^\[Planning Mode\][\s\S]*ultrathink\n\nWhat is shown\?$/);
+      expect(content[4].text).toMatch(/^\[Planning Mode\][^\n]*\n\nWhat is shown\?$/);
     });
 
     it('keeps a text-only message as a single text block when images is empty', async () => {
@@ -1397,6 +1568,61 @@ describe('PersistentClaudeSession', () => {
       // back to its result rather than keeping the previous turn's figure.
       emit({ type: 'result', usage: { input_tokens: 2, output_tokens: 4, cache_read_input_tokens: 300_000 } });
       expect(session.getStats().contextPercent).toBe(30);
+    });
+  });
+
+  describe('onContextHigh', () => {
+    const result = (prompt: number, window?: number) =>
+      mockProc.stdout.emit(
+        'data',
+        Buffer.from(
+          JSON.stringify({
+            type: 'result',
+            usage: { input_tokens: 2, output_tokens: 4, cache_read_input_tokens: prompt - 2 },
+            ...(window ? { modelUsage: { 'claude-opus-5-5': { contextWindow: window } } } : {}),
+          }) + '\n',
+        ),
+      );
+    const started = async (s: InstanceType<typeof PersistentClaudeSession>) => {
+      const fired: Array<{ tokensUsed: number; threshold: number }> = [];
+      s.on('hook:onContextHigh', (d: { tokensUsed: number; threshold: number }) => fired.push(d));
+      const startPromise = s.start();
+      emitInitEvent(mockProc);
+      await startPromise;
+      return fired;
+    };
+
+    it('fires at 70% of the context window the engine reports, once', async () => {
+      const fired = await started(session);
+      result(400_000, 1_000_000);
+      expect(fired).toEqual([]);
+      result(710_000, 1_000_000);
+      result(720_000, 1_000_000);
+      expect(fired).toEqual([{ tokensUsed: 710_000, threshold: 700_000 }]);
+    });
+
+    it("takes the registry's window for the session's model when the engine reports none", async () => {
+      const fired = await started(new PersistentClaudeSession(makeConfig({ model: 'claude-sonnet-5-5' })));
+      result(150_000);
+      expect(fired).toEqual([]);
+      result(710_000);
+      expect(fired).toEqual([{ tokensUsed: 710_000, threshold: 700_000 }]);
+    });
+
+    it('falls back to 140k tokens when the window is not known', async () => {
+      const fired = await started(new PersistentClaudeSession(makeConfig({ model: undefined })));
+      result(150_000);
+      expect(fired).toEqual([{ tokensUsed: 150_000, threshold: 140_000 }]);
+    });
+
+    it("takes the proxied model's window, not the one the CLI reports for the `opus` it is told it runs", async () => {
+      const s = new PersistentClaudeSession(makeConfig({ model: 'o3', baseUrl: 'http://localhost:3000' }));
+      const fired = await started(s);
+      result(130_000, 1_000_000);
+      expect(fired).toEqual([]);
+      result(190_000, 1_000_000);
+      expect(fired).toEqual([{ tokensUsed: 190_000, threshold: 140_000 }]);
+      expect(s.getStats().contextPercent).toBe(95);
     });
   });
 

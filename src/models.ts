@@ -259,17 +259,19 @@ const MODELS: ModelDef[] = [
   // 12.5/1.25/75) but absent from the codex binary, so no engine here can
   // select it.
   {
+    // Priced as Sol, which OpenAI's table lists in its place.
     id: 'gpt-5.6',
     engine: 'codex',
     provider: 'openai',
-    pricing: { input: 4, output: 20, cached: 0.4 },
+    pricing: { input: 5, output: 30, cached: 0.5 },
     contextWindow: 1_050_000,
   },
   {
+    // OpenAI's standard short-context rates, raised from $4/$20 (cached $0.40) by 2026-12-02.
     id: 'gpt-5.6-sol',
     engine: 'codex',
     provider: 'openai',
-    pricing: { input: 4, output: 20, cached: 0.4 },
+    pricing: { input: 5, output: 30, cached: 0.5 },
     contextWindow: 1_050_000,
   },
   {
@@ -356,6 +358,15 @@ const MODELS: ModelDef[] = [
     engine: 'codex',
     provider: 'openai',
     pricing: { input: 2, output: 10, cached: 0.1 },
+    contextWindow: 1_050_000,
+  },
+  // Codex 0.177.1 makes GPT-6.3 Astra its default model. OpenAI lists it at GPT-6.2
+  // Astra's price, with the same long-context tier above 272K input tokens.
+  {
+    id: 'gpt-6.3-astra',
+    engine: 'codex',
+    provider: 'openai',
+    pricing: { input: 8, output: 40, cached: 0.4 },
     contextWindow: 1_050_000,
   },
 
@@ -474,19 +485,24 @@ const MODELS: ModelDef[] = [
   // Prices are the Gemini API paid-tier list rates for the same models. The three
   // newest Flash tiers are $0.75/$3.75 today and are scheduled to double on
   // 2027-01-01; the scheduled number is deliberately NOT priced, because a
-  // future rate is not what a turn run today costs. The same holds for Gemini 4
-  // Argon and Carbon, $2/$10 until 2026-11-30 and $4/$20 from 2026-12-01.
+  // future rate is not what a turn run today costs. Gemini 4 Argon and Carbon
+  // doubled on 2026-12-01, from $2/$10 (cached $0.10) to $4/$20 (cached $0.20).
   //
   // Gemini 4 (agy 1.5.8, `agy models` on 1.5.9): Carbon is the strongest
-  // reasoning model and is offered only with a GEMINI_API_KEY; Argon is the
-  // efficient Pro-class model every sign-in gets, so `agy-pro` names it; Hydrogen
+  // reasoning model, offered with a GEMINI_API_KEY and on sign-ins whose plan
+  // includes it; Argon is the efficient Pro-class model, so `agy-pro` names it
+  // first. Since 2026-12-01 a subscription sign-in lists neither Argon nor
+  // Gemini 3.8 Flash (agy refuses them as an invalid model selection), so each
+  // alias runs on the first model of its AGY_ALIAS_CHAINS entry the sign-in
+  // lists; Hydrogen
   // is the general-purpose fast model and the only one with an `xhigh` tier.
   // gemini-3.1-pro left agy's list in the same release — agy now refuses it as
   // an unknown model — and stays registered only as a real API model with a
   // real price.
-  // Gemini 4 Neon (agy 1.5.12 with a GEMINI_API_KEY, 1.5.13 also with ADC):
-  // $3/$15, cached $0.15, 1M, no dated change announced. Not offered on a plain
-  // Google sign-in, so `agy-pro` stays on Argon.
+  // Gemini 4 Neon (agy 1.5.12 with a GEMINI_API_KEY, 1.5.13 also with ADC; on
+  // 1.5.20 a subscription sign-in lists it too, 2026-11-30): $3/$15, cached
+  // $0.15, 1M, no dated change announced. Not every sign-in's plan offers it,
+  // so `agy-pro` stays on Argon.
   {
     id: 'gemini-4-neon',
     engine: 'agy',
@@ -498,14 +514,14 @@ const MODELS: ModelDef[] = [
     id: 'gemini-4-carbon',
     engine: 'agy',
     provider: 'google',
-    pricing: { input: 2, output: 10, cached: 0.1 },
+    pricing: { input: 4, output: 20, cached: 0.2 },
     contextWindow: 1_000_000,
   },
   {
     id: 'gemini-4-argon',
     engine: 'agy',
     provider: 'google',
-    pricing: { input: 2, output: 10, cached: 0.1 },
+    pricing: { input: 4, output: 20, cached: 0.2 },
     aliases: ['agy-pro'],
     contextWindow: 1_000_000,
   },
@@ -514,6 +530,33 @@ const MODELS: ModelDef[] = [
     engine: 'agy',
     provider: 'google',
     pricing: { input: 1.5, output: 7.5, cached: 0.075 },
+    contextWindow: 1_000_000,
+  },
+  // Orchestrators (`agy models` on 1.5.19: gemini-pro-orchestrator, -neon, -argon) plan on one model and
+  // execute on another, both of agy's choosing, and take no effort tier. Measured on 1.5.19: each variant
+  // planned on gemini-4-neon-high and executed on gemini-4-hydrogen-high, whatever its label names. The agy
+  // session prices an orchestrator turn request by request from the conversation's transcript; these rates
+  // (Neon's, the planner's and the higher of the two) price only what the transcript does not account for.
+  {
+    id: 'gemini-pro-orchestrator',
+    engine: 'agy',
+    provider: 'google',
+    pricing: { input: 3, output: 15, cached: 0.15 },
+    aliases: ['agy-orchestrator'],
+    contextWindow: 1_000_000,
+  },
+  {
+    id: 'gemini-pro-orchestrator-neon',
+    engine: 'agy',
+    provider: 'google',
+    pricing: { input: 3, output: 15, cached: 0.15 },
+    contextWindow: 1_000_000,
+  },
+  {
+    id: 'gemini-pro-orchestrator-argon',
+    engine: 'agy',
+    provider: 'google',
+    pricing: { input: 3, output: 15, cached: 0.15 },
     contextWindow: 1_000_000,
   },
   {
@@ -593,6 +636,15 @@ const MODELS: ModelDef[] = [
     engine: 'grok',
     provider: 'xai',
     pricing: { input: 2, output: 6, cached: 0.5 },
+    contextWindow: 500_000,
+  },
+  // Selectable again on the unified Grok CLI (2.0.13), whose `grok models` lists
+  // Cursor's catalog. docs.x.ai: $2/$6 like 4.6 and 4.7, cached input $0.30.
+  {
+    id: 'grok-4.5',
+    engine: 'grok',
+    provider: 'xai',
+    pricing: { input: 2, output: 6, cached: 0.3 },
     contextWindow: 500_000,
   },
 
@@ -680,6 +732,17 @@ export function lookupModel(idOrAlias: string): ModelDef | undefined {
   return _byId.get(idOrAlias) || _byAlias.get(idOrAlias);
 }
 
+/**
+ * The models each agy alias can run on, in order: the first one the session's sign-in lists in `agy models`.
+ * Which models a sign-in offers depends on it: a GEMINI_API_KEY lists Gemini 4 Argon and Gemini 3.8 Flash, a
+ * subscription sign-in neither since 2026-12-01. The first model of each chain is the one the alias resolves to
+ * where no model list is read.
+ */
+export const AGY_ALIAS_CHAINS: Readonly<Record<string, readonly string[]>> = {
+  'agy-pro': ['gemini-4-argon', 'gemini-4-carbon', 'gemini-4-neon'],
+  'agy-flash': ['gemini-3.8-flash', 'gemini-4-hydrogen'],
+};
+
 /** Resolve alias → canonical id. Returns the input unchanged if not an alias. */
 export function resolveAlias(alias: string): string {
   const m = _byAlias.get(alias);
@@ -704,7 +767,14 @@ export function resolveEngineAndModel(model: string): { engine: EngineType; mode
   const known = lookupModel(model);
   if (known) return { engine: known.engine, model: known.id };
 
-  // 2. Pattern-based fallback for unknown models
+  // 2. agy's own forms, which the `gemini` pattern below would send to the legacy Gemini CLI: a model URL
+  // (`gemini-api://…`, agy's custom models) and a registered agy model with its effort in the slug, as
+  // `agy models` lists them (`gemini-4-neon-high`).
+  if (model.startsWith('gemini-api://')) return { engine: 'agy', model };
+  const tierless = model.replace(/-(?:low|medium|high|xhigh|max)$/, '');
+  if (tierless !== model && lookupModel(tierless)?.engine === 'agy') return { engine: 'agy', model };
+
+  // 3. Pattern-based fallback for unknown models
   if (model.startsWith('gemini') || model.includes('gemini')) return { engine: 'gemini', model };
   if (model.startsWith('gpt') || model.startsWith('o3') || model.startsWith('o4') || model.startsWith('codex'))
     return { engine: 'codex', model };
@@ -712,7 +782,7 @@ export function resolveEngineAndModel(model: string): { engine: EngineType; mode
     return { engine: 'cursor', model };
   if (model.startsWith('grok')) return { engine: 'grok', model };
 
-  // 3. Default: claude engine passthrough
+  // 4. Default: claude engine passthrough
   return { engine: 'claude', model };
 }
 
@@ -774,13 +844,20 @@ export function resolveProvider(model: string): { provider: ProviderName; apiMod
 const ONE_M_SUFFIX = /\[1m\]$/i;
 
 export function getContextWindow(model: string): number {
+  return knownContextWindow(model) ?? 200_000;
+}
+
+/**
+ * The context window of a model the registry knows, or of one whose `[1m]`
+ * suffix names it; undefined for any other, where getContextWindow() assumes 200,000.
+ */
+export function knownContextWindow(model: string): number | undefined {
   const clean = model.replace(/^(anthropic|openai|openai-codex|google|gemini|agy|cursor|grok|xai)\//g, '');
   const bare = resolveAlias(clean.replace(ONE_M_SUFFIX, ''));
   // agy names a model with its thinking effort (gemini-4-hydrogen-high): the window is the base model's.
   // Unfound, it fell back to 200,000 and a conversation at 19 % of a million read as 95 % full.
   const known = lookupModel(bare) ?? lookupModel(bare.replace(/-(low|medium|high|xhigh)$/, ''));
-  const window = known?.contextWindow ?? 200_000;
-  return ONE_M_SUFFIX.test(clean) ? Math.max(window, 1_000_000) : window;
+  return ONE_M_SUFFIX.test(clean) ? Math.max(known?.contextWindow ?? 0, 1_000_000) : known?.contextWindow;
 }
 
 /**
@@ -830,8 +907,15 @@ export function gatewayModelPricing(model: string): ModelPricing {
   return { input: 0, output: 0 };
 }
 
-/** Get pricing for a model. Falls back to sonnet pricing for unknown models. */
-export function getModelPricing(model?: string, defaultModel = 'claude-sonnet-4-6'): ModelPricing {
+/**
+ * The model a fallback position names: the price of a model the registry cannot
+ * price, the context window of a Claude session with no model, and the model of
+ * an OpenAI-compatible request or an ACP session that names none. The current Sonnet.
+ */
+export const FALLBACK_MODEL = 'claude-sonnet-5-5';
+
+/** Get pricing for a model. Falls back to FALLBACK_MODEL's pricing for unknown models. */
+export function getModelPricing(model?: string, defaultModel = FALLBACK_MODEL): ModelPricing {
   // No model means "the engine default" — which still goes through the override
   // map, exactly like an explicit one. `||` and not `??`: an empty string is a
   // missing model, not a model named "", and callers do pass one (`session_start`
@@ -848,7 +932,7 @@ export function getModelPricing(model?: string, defaultModel = 'claude-sonnet-4-
  * this to tell "the user set 0" from "the registry had nothing", which the
  * returned rate cannot express: both are zero.
  */
-export function hasPricingOverride(model?: string, defaultModel = 'claude-sonnet-4-6'): boolean {
+export function hasPricingOverride(model?: string, defaultModel = FALLBACK_MODEL): boolean {
   return _pricingOverrides.has(pricingKey(model || defaultModel));
 }
 

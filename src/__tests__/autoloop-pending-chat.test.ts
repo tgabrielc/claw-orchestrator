@@ -4,6 +4,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { TURN_NOTE_RE } from '../turn-limits.js';
 import { EventEmitter } from 'node:events';
 import { spawn, spawnSync, execFileSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
@@ -188,6 +189,7 @@ const {
   validateStoredRoleBindings,
 } = await import('../kernel/nodes/autoloop.js');
 const { boundedErrorReason } = await import('../sanitize.js');
+const { FORUM_APPENDIX_SEPARATOR } = await import('../autoloop/forum-bridge.js');
 
 type Manager = InstanceType<typeof SessionManager>;
 
@@ -211,8 +213,11 @@ const fence = (tool: string, args: Record<string, unknown>): string =>
 
 const ACK: TurnResult = { text: 'ack', event: { type: 'result', result: 'ok' } };
 
+/** What a role was sent, without what the run forum adds after it (its brief, posts for it) or the turn's limits note. */
 const messageText = (message: string | unknown[]): string =>
-  typeof message === 'string' ? message : JSON.stringify(message);
+  (typeof message === 'string' ? message : JSON.stringify(message))
+    .replace(TURN_NOTE_RE, '')
+    .split(FORUM_APPENDIX_SEPARATOR)[0];
 
 /** Exact chat match: U1 must not match U10. */
 const sent = (planner: MockSession, needle: string): string[] =>
@@ -562,6 +567,14 @@ describe('Autoloop pending chat — runner level', () => {
       'pausedBuffer full of accepted chat; dropping incoming parked message',
     ]);
 
+    // The drops are also counted on the state `autoloopStatus` reports, so a
+    // pause that lost messages does not depend on someone having watched the
+    // error event stream.
+    expect(runner.state.parked_drops).toMatchObject({ parked: 3, incoming: 1 });
+    expect(runner.state.parked_drops?.last_at).toEqual(expect.any(String));
+    // Identity only: the counter never carries message text.
+    expect(JSON.stringify(runner.state.parked_drops)).not.toContain('a9');
+
     // A runner control message is not parked and still works with a full buffer.
     await runner.send(Msg.resume(0));
     await vi.waitFor(() => expect(deliveredChatTexts(delivered)).toHaveLength(1000));
@@ -687,10 +700,12 @@ describe('Autoloop pending chat — manager and HTTP', () => {
     const u1 = mgr.autoloopChat(runId, 'U1');
     await vi.waitFor(() => expect(sent(planner, 'U1')).toEqual(['U1']));
     expect(storedData(runId).inFlightChat?.msg_id).toEqual(expect.any(String));
-    await mgr.autoloopChat(runId, 'U2');
+    // Accepted at once; the call waits for the Planner, which is busy with U1.
+    const u2 = mgr.autoloopChat(runId, 'U2');
     await mgr.autoloopStop(runId, 'c2-stop');
     turns.get('U1')!.reject(new Error('Timeout waiting for response'));
-    await u1;
+    expect(await u1).toMatchObject({ status: 'unconfirmed', reply: '' });
+    expect(await u2).toMatchObject({ status: 'pending', reply: '' });
     await kernelOf(mgr).wait(runId);
 
     const stored = storedData(runId);
@@ -872,9 +887,11 @@ describe('Autoloop pending chat — manager and HTTP', () => {
       });
       const u1 = mgr.autoloopChat(runId, 'U1');
       await vi.waitFor(() => expect(sent(planner, 'U1')).toEqual(['U1']));
-      await mgr.autoloopChat(runId, 'U2');
+      const u2 = mgr.autoloopChat(runId, 'U2');
       turns.get('U1')!.reject(new Error('planner transport failed after send'));
       await expect(u1).rejects.toThrow('planner transport failed after send');
+      // U1's failure is U1's caller's; U2 stays queued.
+      expect(await u2).toMatchObject({ status: 'pending', reply: '' });
       const stored = storedData(runId);
       expect(stored.state.unconfirmed_chat).toMatchObject({ count: 1, history_pending: true });
       expect(storedPendingTexts(runId)).toEqual(['U2']);
@@ -902,9 +919,10 @@ describe('Autoloop pending chat — manager and HTTP', () => {
     const handle = mgr.getAutoloop(runId)!;
     const u1 = mgr.autoloopChat(runId, 'U1');
     await vi.waitFor(() => expect(sent(planner, 'U1')).toEqual(['U1']));
-    await mgr.autoloopChat(runId, 'U2');
+    const u2 = mgr.autoloopChat(runId, 'U2');
     turns.get('U1')!.reject(new Error('Timeout waiting for response'));
-    await u1;
+    expect(await u1).toMatchObject({ status: 'send_timeout', reply: '' });
+    expect(await u2).toMatchObject({ status: 'parked', reply: '' });
 
     const pending = handle.runner.state.pending_dispatch!;
     expect(handle.runner.state).toMatchObject({
@@ -938,10 +956,11 @@ describe('Autoloop pending chat — manager and HTTP', () => {
     handle.runner.on('send_timeout', (e) => timeouts.push(e));
     const u1 = mgr.autoloopChat(runId, 'U1');
     await vi.waitFor(() => expect(sent(planner, 'U1')).toEqual(['U1']));
-    await mgr.autoloopChat(runId, 'U2');
+    const u2 = mgr.autoloopChat(runId, 'U2');
     await mgr.autoloopStop(runId, 'c4-stop');
     turns.get('U1')!.reject(new Error('Timeout waiting for response'));
-    await u1;
+    expect(await u1).toMatchObject({ status: 'unconfirmed', reply: '' });
+    expect(await u2).toMatchObject({ status: 'pending', reply: '' });
     await kernelOf(mgr).wait(runId);
     expect(timeouts).toEqual([]);
     const stored = storedData(runId);
@@ -993,14 +1012,15 @@ describe('Autoloop pending chat — manager and HTTP', () => {
     const handle = mgr.getAutoloop(runId)!;
     const u1 = mgr.autoloopChat(runId, 'U1');
     await vi.waitFor(() => expect(sent(planner, 'U1')).toEqual(['U1']));
-    await mgr.autoloopChat(runId, 'U2');
+    const u2 = mgr.autoloopChat(runId, 'U2');
 
     expect(kernelOf(mgr).cancel(runId)).toBe(true);
     // Settle before the exit observer's 1 s poll; the reply would pause the run if handled.
     turns
       .get('U1')!
       .resolve({ text: fence('pause_loop', { reason: 'late' }), event: { type: 'result', result: 'ok' } });
-    await u1;
+    expect(await u1).toMatchObject({ status: 'unconfirmed', reply: '' });
+    expect(await u2).toMatchObject({ status: 'pending', reply: '' });
     expect(handle.runner.state.status).not.toBe('paused');
     expect(sent(planner, 'U2')).toEqual([]);
 
@@ -1028,9 +1048,11 @@ describe('Autoloop pending chat — manager and HTTP', () => {
     const handle = mgr.getAutoloop(runId)!;
     const u1 = mgr.autoloopChat(runId, 'U1');
     await vi.waitFor(() => expect(sent(planner, 'U1')).toEqual(['U1']));
-    await mgr.autoloopChat(runId, 'U2');
+    const u2 = mgr.autoloopChat(runId, 'U2');
     turns.get('U1')!.reject(new Error('planner transport failed after send'));
     await expect(u1).rejects.toThrow('planner transport failed after send');
+    // U1's failure is U1's caller's; U2 stays queued for the next delivery.
+    expect(await u2).toMatchObject({ status: 'pending', reply: '' });
 
     expect(handle.runner.state.unconfirmed_chat).toMatchObject({ count: 1, history_pending: false });
     expect(fileNoticeTimestamps(workspace, runId)).toHaveLength(1);
@@ -1209,13 +1231,15 @@ describe('Autoloop pending chat — manager and HTTP', () => {
     initGitWorkspace(workspace);
     const inflight = mgr.autoloopChat(runId, 'INFLIGHT');
     await vi.waitFor(() => expect(sent(planner, 'INFLIGHT')).toEqual(['INFLIGHT']));
-    if (opts.alsoPending) await mgr.autoloopChat(runId, opts.alsoPending);
+    // Accepted at once; the call waits for the Planner, which is busy with INFLIGHT.
+    const pending = opts.alsoPending ? mgr.autoloopChat(runId, opts.alsoPending) : undefined;
     const chat = chatFile(workspace, runId);
     if (fs.existsSync(chat)) fs.renameSync(chat, `${chat}.saved`);
     fs.mkdirSync(chat);
     expect(kernelOf(mgr).cancel(runId)).toBe(true);
     turns.get('INFLIGHT')!.resolve(ACK);
-    await inflight;
+    expect(await inflight).toMatchObject({ status: 'unconfirmed', reply: '' });
+    if (pending) expect(await pending).toMatchObject({ status: 'pending', reply: '' });
     await kernelOf(mgr).wait(runId);
     await mgr.shutdown();
     const stored = storedData(runId);

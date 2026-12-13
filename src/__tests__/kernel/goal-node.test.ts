@@ -13,13 +13,13 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { RunKernel } from '../../kernel/engine.js';
+import { RunKernel, validateSpec } from '../../kernel/engine.js';
 import { registerDefaultExecutors } from '../../kernel/nodes/index.js';
 import { composeObjective, GOAL_OBJECTIVE_MAX_CHARS } from '../../kernel/nodes/goal.js';
 import type { GoalSnapshot, GoalStatus, GoalNodeData } from '../../kernel/nodes/goal.js';
-import { goalWorkflow } from '../../kernel/templates/index.js';
+import { fanoutAgentsBudget, fanoutWorkflow, goalWorkflow } from '../../kernel/templates/index.js';
 import { acquireLease, commit, loadRun, releaseLease } from '../../kernel/store.js';
-import type { RunRecord, WorkflowSpec } from '../../kernel/types.js';
+import type { FanoutNode, RunRecord, WorkflowSpec } from '../../kernel/types.js';
 import { ensureForumSpool, forumPost } from '../../kernel/forum.js';
 
 let tmp: string;
@@ -320,6 +320,39 @@ describe('goal node', () => {
     expect((done!.nodes.goal.data as GoalNodeData).resumes).toBe(1);
   });
 
+  it('hands a reopened session its token budget with the resume, on every engine whose budget is clawo’s', async () => {
+    for (const [engine, resume] of [
+      ['agy', { status: 'active', tokenBudget: 1000, budgetFrom: 0 }],
+      // Codex keeps the goal's budget on the thread.
+      ['codex', { status: 'active' }],
+    ] as const) {
+      const m = fakeManager((_config, n) => {
+        const s = new FakeGoalSession('thread-B');
+        if (n === 1) {
+          s.onSet = (_p, self) => setTimeout(() => self.emit('close', 1), 5);
+        } else {
+          // The new process finds the goal paused, as a turn-driven engine leaves it.
+          s.goal = {
+            objective: 'make it faster',
+            status: 'paused',
+            tokenBudget: null,
+            tokensUsed: 10,
+            timeUsedSeconds: 1,
+          };
+          s.onSet = (p, self) => p.status === 'active' && self.move('complete');
+        }
+        return s;
+      });
+      const kernel = kernelWith(m);
+      const done = await kernel.wait(
+        (await kernel.start(oneGoal({ engine, tokenBudget: 1000, capacityRetry: { max: 3, backoffMs: 5 } }))).runId,
+      );
+      expect(done!.nodes.goal.state).toBe('succeeded');
+      expect(m.starts).toHaveLength(2);
+      expect([...m.sessions.values()][1].sets).toEqual([resume]);
+    }
+  });
+
   it('refuses to start the goal over when the stored thread cannot be resumed', async () => {
     const m = fakeManager((_c, n) => {
       const s = new FakeGoalSession(n === 1 ? 'thread-1' : 'some-new-thread');
@@ -344,6 +377,34 @@ describe('goal node', () => {
     const session = [...m.sessions.values()][0];
     expect(session.interrupted).toBe(1);
     expect(session.sets.at(-1)).toEqual({ status: 'paused' });
+  });
+
+  it('on cancel, calls off a wait for the workspace the goal is still in', async () => {
+    // setGoal does not return while the session's turn waits for its workspace.
+    let release!: () => void;
+    const m = Object.assign(
+      fakeManager(() => {
+        const s = new FakeGoalSession('t');
+        s.setGoal = () =>
+          new Promise<GoalSnapshot>((_resolve, reject) => (release = () => reject(new Error('called off'))));
+        return s;
+      }),
+      { interrupted: [] as string[] },
+    );
+    (m as unknown as { interruptSession(name: string): Promise<{ interrupted: boolean }> }).interruptSession = async (
+      name: string,
+    ) => {
+      m.interrupted.push(name);
+      release();
+      return { interrupted: true };
+    };
+    const kernel = kernelWith(m);
+    const run = await kernel.start(oneGoal());
+    await new Promise((r) => setTimeout(r, 50));
+    kernel.cancel(run.runId);
+    const done = await kernel.wait(run.runId);
+    expect(done!.state).toBe('cancelled');
+    expect(m.interrupted).toEqual([String(m.starts[0].name)]);
   });
 
   it('delivers a steer into the running turn', async () => {
@@ -497,7 +558,7 @@ describe('goal node after a crash', () => {
     const kernel = kernelWith(m);
     const first = await kernel.start({ ...oneGoal(), forum: true });
     expect((await kernel.wait(first.runId))!.nodes.goal.state).toBe('succeeded');
-    // While it was done, a tester left it a FAIL.
+    // While it was done, a tester left it a FAIL (after the goal's own handover, p00001).
     forumPost(ensureForumSpool(first.runId, {}), 'tester', { title: 'FAIL @goal the boat sinks at the dock' });
     await crashedInGoal(first.runId);
 
@@ -510,7 +571,7 @@ describe('goal node after a crash', () => {
     expect(m2.starts).toHaveLength(1);
     expect(m2.starts[0].resumeSessionId).toBe('thread-F');
     const objective = [...m2.sessions.values()][0].sets[0].objective ?? '';
-    expect(objective).toContain('p00001 tester: FAIL @goal the boat sinks at the dock');
+    expect(objective).toContain('p00002 tester: FAIL @goal the boat sinks at the dock');
     expect(objective).toMatch(/---\n\nmake it faster$/);
   });
 
@@ -545,6 +606,91 @@ describe('goal node after a crash', () => {
     const lighting = objectives.find((o) => o.endsWith('light the scene'))!;
     expect(lighting).toContain('You are "lighting", one agent of a team that shares a forum with sound');
     expect(lighting).toContain(`--as lighting`);
+  });
+
+  it('hands a paused goal its token budget when the resumed process takes it up', async () => {
+    const m = fakeManager(() => {
+      const s = new FakeGoalSession('thread-P');
+      s.onSet = (_p, self) => self.move('complete', { tokensUsed: 50 });
+      return s;
+    });
+    const kernel = kernelWith(m);
+    const first = await kernel.start(oneGoal({ engine: 'agy', tokenBudget: 1000 }));
+    await kernel.wait(first.runId);
+    // The process died with the goal paused.
+    await crashedInGoal(first.runId, (r) => {
+      (r.nodes.goal.data as GoalNodeData).status = 'paused';
+    });
+
+    const m2 = fakeManager(() => {
+      const s = new FakeGoalSession('thread-P');
+      s.goal = { objective: 'make it faster', status: 'paused', tokenBudget: null, tokensUsed: 50, timeUsedSeconds: 1 };
+      s.onSet = (p, self) => p.status === 'active' && self.move('complete');
+      return s;
+    });
+    const kernel2 = kernelWith(m2);
+    await kernel2.resume(first.runId);
+    const done = await kernel2.wait(first.runId);
+    expect(m2.starts[0].resumeSessionId).toBe('thread-P');
+    expect([...m2.sessions.values()][0].sets).toEqual([{ status: 'active', tokenBudget: 1000, budgetFrom: 0 }]);
+    expect(done!.nodes.goal.state).toBe('succeeded');
+  });
+
+  it('counts a reopened goal’s budget from where its objective was set on the thread, also when it sets it again', async () => {
+    // The thread had used 400 tokens before the objective was set on it.
+    const m = fakeManager(() => {
+      const s = new FakeGoalSession('thread-Q');
+      s.goal = {
+        objective: 'earlier work',
+        status: 'complete',
+        tokenBudget: null,
+        tokensUsed: 400,
+        timeUsedSeconds: 1,
+      };
+      s.onSet = (_p, self) => self.move('complete', { tokensUsed: 450 });
+      return s;
+    });
+    const kernel = kernelWith(m);
+    const first = await kernel.start(oneGoal({ engine: 'agy', tokenBudget: 1000 }));
+    await kernel.wait(first.runId);
+    expect((loadRun(first.runId)!.nodes.goal.data as GoalNodeData).budgetFrom).toBe(400);
+
+    // Reopened with the goal paused: the resume says where the budget counts from.
+    await crashedInGoal(first.runId, (r) => {
+      (r.nodes.goal.data as GoalNodeData).status = 'paused';
+    });
+    const m2 = fakeManager(() => {
+      const s = new FakeGoalSession('thread-Q');
+      s.goal = {
+        objective: 'make it faster',
+        status: 'paused',
+        tokenBudget: null,
+        tokensUsed: 450,
+        timeUsedSeconds: 1,
+      };
+      s.onSet = (p, self) => p.status === 'active' && self.move('complete');
+      return s;
+    });
+    const kernel2 = kernelWith(m2);
+    await kernel2.resume(first.runId);
+    await kernel2.wait(first.runId);
+    expect([...m2.sessions.values()][0].sets).toEqual([{ status: 'active', tokenBudget: 1000, budgetFrom: 400 }]);
+
+    // Reopened with the goal gone: the same objective is set again, counted from the same place.
+    await crashedInGoal(first.runId, (r) => {
+      (r.nodes.goal.data as GoalNodeData).status = 'paused';
+    });
+    const m3 = fakeManager(() => {
+      const s = new FakeGoalSession('thread-Q');
+      s.onSet = (_p, self) => self.move('complete');
+      return s;
+    });
+    const kernel3 = kernelWith(m3);
+    await kernel3.resume(first.runId);
+    await kernel3.wait(first.runId);
+    expect([...m3.sessions.values()][0].sets).toEqual([
+      { objective: 'make it faster', tokenBudget: 1000, budgetFrom: 400 },
+    ]);
   });
 
   it('picks a goal blocked over capacity back up after a crash in the backoff', async () => {
@@ -877,6 +1023,32 @@ describe('goal node on claude', () => {
     );
   });
 
+  it('refuses a read-only goal that would run on Claude Code, whose goal loop cannot be held to reading', async () => {
+    const kernel = kernelWith(fakeManager(() => new FakeGoalSession('t')));
+    await expect(kernel.start(oneGoal({ engine: 'claude', sandboxMode: 'read-only' }))).rejects.toThrow(
+      /sandboxMode 'read-only' is not supported on a Claude Code goal/,
+    );
+    await expect(
+      kernel.start(oneGoal({ engine: 'codex', sandboxMode: 'read-only', fallbackEngines: ['claude'] })),
+    ).rejects.toThrow(/not supported on a Claude Code goal/);
+    await expect(
+      kernel.start({
+        name: 'f',
+        cwd: '/tmp',
+        nodes: [
+          {
+            id: 'fan',
+            kind: 'fanout',
+            prompt: 'p',
+            agents: [{ name: 'a', engine: 'claude', objective: 'o', sandboxMode: 'read-only' }],
+          } as never,
+        ],
+      }),
+    ).rejects.toThrow(/agent 'a' runs a goal, and sandboxMode 'read-only' is not supported on a Claude Code goal/);
+    // On codex it holds.
+    expect((await kernel.start(oneGoal({ engine: 'codex', sandboxMode: 'read-only' }))).runId).toBeTruthy();
+  });
+
   it('opens a claude session with its own id and a transcript it can resume, then completes', async () => {
     const m = claudeManager((s) => {
       s.onSet = (_p, self) => self.move('complete', { tokensUsed: 42 });
@@ -901,6 +1073,30 @@ describe('goal node on claude', () => {
     expect(start.customSessionId).toMatch(/^[0-9a-f-]{36}$/);
     expect(m.opens[0]).toMatchObject({ threadId: start.customSessionId, resumed: false });
     expect((done!.nodes.goal.data as GoalNodeData).threadId).toBe(start.customSessionId);
+  });
+
+  it("holds the goal's session to the run's permissionLimits, and refuses tools its engine cannot hold", async () => {
+    const m = fakeManager(() => {
+      const s = new FakeGoalSession('thread-L');
+      s.onSet = (_p, self) => self.move('complete');
+      return s;
+    });
+    const kernel = kernelWith(m);
+    const held = await kernel.start(oneGoal(), { permissionLimits: { permissionMode: 'acceptEdits' } });
+    expect((await kernel.wait(held.runId))!.nodes.goal.state).toBe('succeeded');
+    expect(m.starts[0]).toMatchObject({ permissionMode: 'acceptEdits', sandboxMode: 'workspace-write' });
+
+    // A session that only reads: so does its goal.
+    const reads = await kernel.start(oneGoal(), { permissionLimits: { sandboxMode: 'read-only' } });
+    expect((await kernel.wait(reads.runId))!.nodes.goal.state).toBe('succeeded');
+    expect(m.starts[1]).toMatchObject({ permissionMode: 'plan', sandboxMode: 'read-only' });
+
+    // Codex takes no tool lists: a goal for a session that denies tools does not start there.
+    const tools = await kernel.start(oneGoal(), { permissionLimits: { disallowedTools: ['WebFetch'] } });
+    const refused = (await kernel.wait(tools.runId))!;
+    expect(refused.nodes.goal.state).toBe('failed');
+    expect(refused.nodes.goal.error).toMatch(/denies tools \(WebFetch\).*engine 'codex-app'/);
+    expect(m.starts).toHaveLength(2);
   });
 
   it('resumes the same claude session after the process exits, handing over what it spent', async () => {
@@ -1036,6 +1232,54 @@ describe('fan-out agents that run goals', () => {
     expect(objectives.sort()).toEqual(['build it in alpha', 'build it in beta']);
   });
 
+  it("gives every agent the fan-out's own timeout as its wait for the workspace, sized for agents that take turns", async () => {
+    const m = mixedManager();
+    const kernel = kernelWith(m);
+    const run = await kernel.start(spec(tmp));
+    const done = await kernel.wait(run.runId);
+    expect(done!.nodes.impl.state).toBe('succeeded');
+    // A node written without `timeoutMs` is bounded for its agents one after another: the turn agent, then each goal.
+    const agents = (spec(tmp).nodes[0] as FanoutNode).agents;
+    const bound = fanoutAgentsBudget(agents, undefined);
+    expect(bound).toBe(3 * (30 * 60_000 + 30_000));
+    // Each agent waits for the writers ahead of it for as long as the node may run, goals included.
+    expect(m.starts.map((c) => [c.engine, c.workspaceLockTimeoutMs])).toEqual(
+      expect.arrayContaining([
+        ['claude', bound],
+        ['codex-app', bound],
+        ['codex-app', bound],
+      ]),
+    );
+    expect(m.starts).toHaveLength(3);
+    const goalRuns = (done!.nodes.impl.data as { goalRuns: Record<string, string> }).goalRuns;
+    expect(loadRun(goalRuns.alpha)!.spec.nodes[0]).toMatchObject({ kind: 'goal', workspaceLockTimeoutMs: bound });
+
+    // A node's own timeout is the wait.
+    const m2 = mixedManager();
+    const kernel2 = kernelWith(m2);
+    const timed = await kernel2.start({
+      ...spec(tmp),
+      nodes: [{ ...(spec(tmp).nodes[0] as FanoutNode), timeoutMs: 7_200_000 }],
+    });
+    await kernel2.wait(timed.runId);
+    expect(m2.starts.map((c) => c.workspaceLockTimeoutMs)).toEqual([7_200_000, 7_200_000, 7_200_000]);
+  });
+
+  it('sizes the fan-out template for goals that take turns, and refuses a bad wait on a goal node', () => {
+    const agents = [
+      { name: 'a', engine: 'codex' as const, objective: 'part a', timeoutMs: 2 * 3_600_000 },
+      { name: 'b', engine: 'codex' as const, objective: 'part b', timeoutMs: 3 * 3_600_000 },
+      { name: 'c', engine: 'claude' as const },
+    ];
+    const node = fanoutWorkflow({ task: 't', cwd: tmp, agents }).nodes[0] as FanoutNode;
+    // One turn agent, then the two goals one after the other — not the longer goal alone.
+    expect(node.timeoutMs).toBe(30 * 60_000 + 30_000 + 2 * 3_600_000 + 30_000 + 3 * 3_600_000 + 30_000);
+    expect(() => validateSpec(oneGoal({ workspaceLockTimeoutMs: 0 }))).toThrow(
+      /workspaceLockTimeoutMs must be a positive number/,
+    );
+    expect(() => validateSpec(oneGoal({ workspaceLockTimeoutMs: 60_000 }))).not.toThrow();
+  });
+
   it('refuses at start a goal agent on an engine no goal runs on, and synthesis beside goal agents', async () => {
     const kernel = kernelWith(mixedManager());
     const one = (agent: Record<string, unknown>, extra: Record<string, unknown> = {}): WorkflowSpec => ({
@@ -1097,6 +1341,71 @@ describe("a goal under the run's spend cap", () => {
     const session = [...m.sessions.values()][0];
     expect(session.sets.at(-1)).toEqual({ status: 'paused' });
   });
+
+  it('holds a fan-out goal agent to what is left of the cap, or to the fan-out’s own per-agent cap when lower', async () => {
+    for (const [perAgent, cap] of [
+      [undefined, 2],
+      [1.5, 1.5],
+    ] as const) {
+      // Left alone, the goal would complete having spent $2.50.
+      const m = fakeManager(() => {
+        const s = new FakeGoalSession('thread-fan$');
+        s.onSet = (_p, self) => setTimeout(() => self.move('complete'), 300);
+        return s;
+      });
+      const kernel = kernelWith({ ...m, getStatus: () => ({ stats: { costUsd: 2.5 } }) } as never);
+      const run = await kernel.start({
+        name: 'fan-capped',
+        cwd: tmp,
+        maxBudgetUsd: 2,
+        nodes: [
+          {
+            id: 'fan',
+            kind: 'fanout',
+            prompt: 'p',
+            ...(perAgent ? { maxBudgetUsd: perAgent } : {}),
+            agents: [{ name: 'g', engine: 'codex', objective: 'make it faster' }],
+          } as never,
+        ],
+      });
+      const done = await kernel.wait(run.runId);
+      const child = loadRun((done!.nodes.fan.data as { goalRuns: Record<string, string> }).goalRuns.g)!;
+      expect(child.spec.maxBudgetUsd).toBe(cap);
+      expect(child.nodes.goal.state).toBe('failed');
+      expect(child.nodes.goal.error).toContain(`this goal cost $2.50 of the $${cap.toFixed(2)} left`);
+      expect([...m.sessions.values()][0].sets.at(-1)).toEqual({ status: 'paused' });
+    }
+  });
+});
+
+describe('goals of one fan-out, run at once', () => {
+  it('each get an even share of what is left of the run, not the whole of it', async () => {
+    const m = fakeManager(() => {
+      const s = new FakeGoalSession('thread-share');
+      s.onSet = (_p, self) => self.move('complete', { tokensUsed: 1, timeUsedSeconds: 1 });
+      return s;
+    });
+    const kernel = kernelWith(m);
+    const run = await kernel.start({
+      name: 'fan-shared',
+      cwd: tmp,
+      maxBudgetUsd: 2,
+      nodes: [
+        {
+          id: 'fan',
+          kind: 'fanout',
+          prompt: 'p',
+          agents: [
+            { name: 'a', engine: 'codex', objective: 'make it faster' },
+            { name: 'b', engine: 'codex', objective: 'make it smaller' },
+          ],
+        } as never,
+      ],
+    });
+    const done = await kernel.wait(run.runId);
+    const goalRuns = (done!.nodes.fan.data as { goalRuns: Record<string, string> }).goalRuns;
+    for (const name of ['a', 'b']) expect(loadRun(goalRuns[name])!.spec.maxBudgetUsd).toBe(1);
+  });
 });
 
 describe("a goal's spend in the run's ledger row", () => {
@@ -1135,7 +1444,10 @@ describe('a goal on a forum', () => {
     const setGoal = (m.sessions.values().next().value as FakeGoalSession).sets[0];
     expect(String(setGoal.objective)).toMatch(/This session is read-only, so the forum command is not available/);
     const { forumSnapshot } = await import('../../kernel/forum.js');
-    expect(forumSnapshot(run.runId).posts).toMatchObject([{ from: 'goal', title: 'DONE: parser fixed', via: 'reply' }]);
+    expect(forumSnapshot(run.runId).posts).toMatchObject([
+      { from: 'goal', title: 'DONE: parser fixed', via: 'reply' },
+      { from: 'goal', title: 'DONE: goal output', via: 'output' },
+    ]);
   });
 });
 
@@ -1206,5 +1518,50 @@ describe("a Claude goal at its account's usage limit", () => {
       ).runId,
     );
     expect(m.starts[0]).toMatchObject({ engine: 'claude', claudeAccount: 'auto' });
+  });
+});
+
+describe('a goal on the engine’s own loop (nativeGoal)', () => {
+  function nativeManager(onGoalSession: (opts: { native?: boolean } | undefined) => void) {
+    const m = fakeManager(() => {
+      const s = new FakeGoalSession('conv-N');
+      s.onSet = (_p, self) => self.move('complete', { tokensUsed: 3, timeUsedSeconds: 1 });
+      return s;
+    });
+    Object.assign(m, {
+      goalSession: (name: string, _open: unknown, opts?: { native?: boolean }) => {
+        onGoalSession(opts);
+        if (opts?.native && name.includes('refuse')) throw new Error('a native goal loop is not supported on grok');
+        return m.sessions.get(name);
+      },
+    });
+    return m;
+  }
+
+  it('asks the manager for the native adapter only when the node says so', async () => {
+    const asked: Array<{ native?: boolean } | undefined> = [];
+    const kernel = kernelWith(nativeManager((o) => asked.push(o)));
+    const native = await kernel.wait((await kernel.start(oneGoal({ engine: 'grok', nativeGoal: true }))).runId);
+    expect(native!.nodes.goal.state).toBe('succeeded');
+    const plain = await kernel.wait((await kernel.start(oneGoal({ engine: 'grok' }))).runId);
+    expect(plain!.nodes.goal.state).toBe('succeeded');
+    expect(asked).toEqual([{ native: true }, undefined]);
+  });
+
+  it('fails the node with the manager’s reason when the engine has no loop of its own', async () => {
+    const kernel = kernelWith(nativeManager(() => {}));
+    const spec = oneGoal({ engine: 'grok', nativeGoal: true });
+    spec.nodes[0].id = 'refuse';
+    const done = await kernel.wait((await kernel.start(spec)).runId);
+    expect(done!.nodes.refuse.state).toBe('failed');
+    expect(done!.nodes.refuse.error).toContain('a native goal loop is not supported on grok');
+  });
+
+  it('is carried by the goal template, and absent unless asked for', () => {
+    expect(goalWorkflow({ task: 'x', cwd: tmp, engine: 'agy', nativeGoal: true }).nodes[0]).toMatchObject({
+      kind: 'goal',
+      nativeGoal: true,
+    });
+    expect('nativeGoal' in goalWorkflow({ task: 'x', cwd: tmp }).nodes[0]).toBe(false);
   });
 });

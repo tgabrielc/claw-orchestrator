@@ -47,11 +47,13 @@ function createMockManager(): SessionManager {
     stopSession: vi.fn().mockResolvedValue(undefined),
     sendMessage: vi.fn().mockResolvedValue({ output: 'hello', requestId: 'r1' }),
     getStatus: vi.fn().mockReturnValue({ isReady: true, turns: 0 }),
+    getStatusDetailed: vi.fn().mockResolvedValue({ isReady: true, turns: 0 }),
     getCost: vi.fn().mockReturnValue({ totalUsd: 0 }),
     setModel: vi.fn(),
     setEffort: vi.fn(),
+    switchEffort: vi.fn().mockResolvedValue({ effort: 'high', live: false }),
     grepSession: vi.fn().mockResolvedValue([]),
-    compactSession: vi.fn().mockResolvedValue(undefined),
+    compactSession: vi.fn().mockResolvedValue({ ok: true, trigger: 'manual' }),
     interruptSession: vi.fn().mockResolvedValue({ interrupted: true }),
     switchModel: vi.fn().mockResolvedValue({ name: 'test', engine: 'claude' }),
     listAgents: vi.fn().mockReturnValue([]),
@@ -669,13 +671,26 @@ describe('EmbeddedServer', () => {
       expect(manager.switchModel).toHaveBeenCalledWith('test', 'haiku');
     });
 
-    it('routes /session/status to manager.getStatus', async () => {
+    it('routes /session/status to manager.getStatusDetailed', async () => {
       const res = await request(port, '/session/status', {
         method: 'POST',
         body: { name: 'test' },
       });
       expect(res.status).toBe(200);
-      expect(manager.getStatus).toHaveBeenCalledWith('test');
+      expect(manager.getStatusDetailed).toHaveBeenCalledWith('test');
+    });
+
+    it('routes /session/effort to manager.switchEffort, and says whether it switched in place', async () => {
+      const res = await request(port, '/session/effort', { method: 'POST', body: { name: 'test', level: 'high' } });
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ ok: true, effort: 'high', live: false });
+      expect(manager.switchEffort).toHaveBeenCalledWith('test', 'high');
+    });
+
+    it('routes /session/compact to manager.compactSession and returns its outcome', async () => {
+      const res = await request(port, '/session/compact', { method: 'POST', body: { name: 'test' } });
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ ok: true, trigger: 'manual' });
     });
 
     it('routes /session/cost to manager.getCost', async () => {
@@ -685,6 +700,26 @@ describe('EmbeddedServer', () => {
       });
       expect(res.status).toBe(200);
       expect(manager.getCost).toHaveBeenCalledWith('test');
+    });
+
+    // These routes answer GET, which has no body: the query string carries the fields.
+    it('reads a session read route’s fields from the query string on GET, and the body’s first on POST', async () => {
+      expect((await request(port, '/session/status?name=q1')).status).toBe(200);
+      expect(manager.getStatusDetailed).toHaveBeenLastCalledWith('q1');
+      expect((await request(port, '/session/cost?name=q2')).status).toBe(200);
+      expect(manager.getCost).toHaveBeenLastCalledWith('q2');
+      expect((await request(port, '/session/team-list?name=q3')).status).toBe(200);
+      expect(manager.teamList).toHaveBeenLastCalledWith('q3');
+      expect((await request(port, '/session/grep?name=q4&pattern=err&limit=5')).status).toBe(200);
+      expect(manager.grepSession).toHaveBeenLastCalledWith('q4', 'err', 5);
+      expect((await request(port, '/session/grep?name=q5&pattern=err')).status).toBe(200);
+      expect(manager.grepSession).toHaveBeenLastCalledWith('q5', 'err', undefined);
+      const post = await request(port, '/session/grep?name=q6&pattern=x', {
+        method: 'POST',
+        body: { name: 'b6', pattern: 'warn', limit: 2 },
+      });
+      expect(post.status).toBe(200);
+      expect(manager.grepSession).toHaveBeenLastCalledWith('b6', 'warn', 2);
     });
 
     it('starts the /council/new preset with every agent on the current Opus', async () => {
@@ -707,6 +742,7 @@ describe('EmbeddedServer', () => {
       'compactSession',
       'setModel',
       'setEffort',
+      'switchEffort',
       'teamSend',
       'createAgent',
       'createSkill',
@@ -847,6 +883,13 @@ describe('EmbeddedServer', () => {
         expect(res.status).toBe(200);
         expect(workflowApprove).toHaveBeenLastCalledWith('r1', approved);
       }
+      // A comment goes with the answer.
+      const res = await request(port, '/workflow/r1/approve', {
+        method: 'POST',
+        body: { approved: true, comment: 'use pnpm' },
+      });
+      expect(res.status).toBe(200);
+      expect(workflowApprove).toHaveBeenLastCalledWith('r1', true, 'use pnpm');
     });
 
     it('returns 404 for unknown routes', async () => {

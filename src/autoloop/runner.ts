@@ -22,6 +22,7 @@ import {
   DEFAULT_PUSH_POLICY,
   MAX_METRIC_HISTORY,
   resolveAutoloopTimeoutConfig,
+  type AutoloopChatStatus,
   type AutoloopConfig,
   type AutoloopParkedMessage,
   type AutoloopState,
@@ -33,6 +34,13 @@ const MAX_DISPATCH_DEPTH = 64;
  *  operator pauses while policy pushes keep arriving. Oldest untracked
  *  messages are dropped; accepted chat is never evicted. */
 const MAX_PAUSED_BUFFER = 1000;
+/** A `sendChat` caller waiting for what becomes of its message. */
+interface ChatWaiter {
+  status: AutoloopChatStatus;
+  resolve: (status: AutoloopChatStatus) => void;
+  reject: (err: unknown) => void;
+}
+
 /** Most accepted chat entries that may wait for handoff at once. */
 export const MAX_PENDING_CHAT = 1000;
 /** Most UTF-8 bytes of accepted chat text that may wait for handoff at once. */
@@ -130,7 +138,7 @@ const LEASE_RENEWING_ACTIVITY_SET = new Set<string>(LEASE_RENEWING_ACTIVITY_KIND
  * Events emitted by the runner (string keys, documented payloads):
  * - 'message'    : (env: AnyAutoloopMessage) — every routed message
  * - 'state'      : (state: AutoloopState) — status / iter changes
- * - 'push'       : ({ level, summary, detail?, channel }) — fired before notifyUser
+ * - 'push'       : ({ level, summary, detail?, channel }, env) — fired before notifyUser
  * - 'iter_done'  : ({ iter, verdict, metric }) — Reviewer verdict committed
  * - 'send_timeout': (payload: SendTimeoutPayload) — recoverable agent deadline
  * - 'timeout'    : (event: AutoloopTimeoutEvent) — lease or hard deadline expired
@@ -149,6 +157,12 @@ export class AutoloopRunner extends EventEmitter {
    */
   private pausedBuffer: AnyAutoloopMessage[] = [];
   private draining = false;
+  /** Chats a `sendChat` caller is waiting on, by `msg_id`: what became of each so far, and its caller's deferred. */
+  private readonly chatWaiters = new Map<string, ChatWaiter>();
+  /** While a drain runs, the message being handled; a throw leaves it set for the drain's end. Null otherwise. */
+  private drainFailedOn: AnyAutoloopMessage | null = null;
+  /** Drain errors already handed to the caller whose message they belong to, so they are not reported twice. */
+  private readonly ownedDrainErrors = new WeakSet<object>();
   private regressionStreak = 0;
   private rejectStreak = 0;
   /** Recent push events for dedup (5 min window). */
@@ -175,6 +189,8 @@ export class AutoloopRunner extends EventEmitter {
   private restorePhase: 'none' | 'loaded' | 'reconciled' = 'none';
   /** Restored pending chat ids, released in this order once the run is ready. */
   private restoredChatIds: string[] = [];
+  /** Envelopes a role's turn produced (the dispatcher's replies), as opposed to the runner's or an operator's. */
+  private readonly agentMessages = new WeakSet<AnyAutoloopMessage>();
 
   constructor(config: AutoloopConfig) {
     super();
@@ -301,7 +317,13 @@ export class AutoloopRunner extends EventEmitter {
     this.activityLeaseTimer = setTimeout(
       () => {
         this.activityLeaseTimer = null;
-        this.expireActivityLease();
+        // A throw in a timer callback is uncaught and ends the host process,
+        // taking every other run with it. Report it like the async paths do.
+        try {
+          this.expireActivityLease();
+        } catch (err) {
+          this.emit('error', err);
+        }
       },
       Math.max(0, activityDeadline - Date.now()),
     );
@@ -375,13 +397,17 @@ export class AutoloopRunner extends EventEmitter {
     const stallMs = this.config.stallMs ?? DEFAULT_STALL_MS;
     const intervalMs = this.config.stallCheckIntervalMs ?? DEFAULT_STALL_CHECK_MS;
     this.stallTimer = setInterval(() => {
-      if (this.state.status !== 'running') return;
-      const idleFor = Date.now() - this.state.last_activity_at;
-      if (idleFor < stallMs) return;
-      // Reuse the policy-push pipeline so dedup applies.
-      void this.firePolicyPush('on_stall_30min', this.state.iter).catch((err) => {
+      try {
+        if (this.state.status !== 'running') return;
+        const idleFor = Date.now() - this.state.last_activity_at;
+        if (idleFor < stallMs) return;
+        // Reuse the policy-push pipeline so dedup applies.
+        void this.firePolicyPush('on_stall_30min', this.state.iter).catch((err) => {
+          this.emit('error', err);
+        });
+      } catch (err) {
         this.emit('error', err);
-      });
+      }
     }, intervalMs);
     // Don't keep node alive solely for stall checking.
     this.stallTimer?.unref?.();
@@ -393,6 +419,74 @@ export class AutoloopRunner extends EventEmitter {
     this.recordActivity('queue_message_accepted');
     this.queue.push(env);
     await this.drain();
+  }
+
+  /**
+   * Enqueue an accepted chat envelope and resolve with what becomes of it,
+   * not of the last message the drain handles: `completed` once its own
+   * Planner turn has finished and the runner has applied the controls that
+   * turn emitted (a pause, say), `parked` while the run is paused, and so on
+   * (see `AutoloopChatStatus`). It does not wait for the turns of other
+   * messages, its own follow-ups included: the drain goes on in the background
+   * and an error from a later message is emitted as `error`, as for any drain
+   * no caller awaits. Rejects only with an error from handling this message.
+   * `pending` when the drain ended without handing it over (the run stopped, or
+   * an earlier message failed); it then stays queued for the next drain.
+   */
+  sendChat(env: AnyAutoloopMessage): Promise<AutoloopChatStatus> {
+    validateMessage(env);
+    if (this.chatWaiters.has(env.msg_id)) {
+      throw new Error(`autoloop chat ${env.msg_id} is already being sent; a message is sent once`);
+    }
+    this.recordActivity('queue_message_accepted');
+    const outcome = new Promise<AutoloopChatStatus>((resolve, reject) => {
+      this.chatWaiters.set(env.msg_id, { status: 'pending', resolve, reject });
+    });
+    this.queue.push(env);
+    if (!this.draining) {
+      void this.drain().catch((err: unknown) => {
+        if (!(typeof err === 'object' && err !== null && this.ownedDrainErrors.has(err))) this.emit('error', err);
+      });
+    }
+    return outcome;
+  }
+
+  /** Record what became of a chat a `sendChat` caller is waiting on. */
+  private noteChat(env: AnyAutoloopMessage, status: AutoloopChatStatus): void {
+    const waiter = this.chatWaiters.get(env.msg_id);
+    if (waiter) waiter.status = status;
+  }
+
+  /** Answer every waiting chat whose message has been handled. */
+  private releaseHandledChats(): void {
+    for (const [msgId, waiter] of this.chatWaiters) {
+      if (waiter.status === 'pending') continue;
+      this.chatWaiters.delete(msgId);
+      waiter.resolve(waiter.status);
+    }
+  }
+
+  /**
+   * At the end of a drain, answer every chat still waiting. One whose message
+   * was never handed over is `pending`, unless handling it is what stopped the
+   * drain: its caller then gets that error, which is marked as delivered.
+   */
+  private settleChatWaiters(failure: { err: unknown } | null): void {
+    this.releaseHandledChats();
+    for (const [msgId, waiter] of this.chatWaiters) {
+      this.chatWaiters.delete(msgId);
+      if (failure && this.drainFailedOn?.msg_id === msgId) {
+        if (typeof failure.err === 'object' && failure.err !== null) this.ownedDrainErrors.add(failure.err);
+        waiter.reject(failure.err);
+      } else {
+        waiter.resolve('pending');
+      }
+    }
+  }
+
+  /** Whether `env` came out of a role's turn, rather than from the runner or an operator. */
+  emittedByAgent(env: AnyAutoloopMessage): boolean {
+    return this.agentMessages.has(env);
   }
 
   /** External entry: user typed something to Planner. */
@@ -565,10 +659,21 @@ export class AutoloopRunner extends EventEmitter {
   private async drain(): Promise<void> {
     if (this.draining) return; // a previous send() is already draining; new items will be picked up
     this.draining = true;
+    this.drainFailedOn = null;
+    let failure: { err: unknown } | null = null;
     try {
       const maxDepth = this.config.maxDispatchDepth ?? MAX_DISPATCH_DEPTH;
+      // The depth bounds messages handled WITHOUT progress, which is what a
+      // ping-pong looks like. A committed verdict advances the iter, so the
+      // count restarts there: a run chaining many legitimate iters in one drain
+      // must not be stranded mid-handoff with every role idle.
       let depth = 0;
+      let progressIter = this.state.iter;
       while (this.queue.length > 0) {
+        if (this.state.iter !== progressIter) {
+          progressIter = this.state.iter;
+          depth = 0;
+        }
         if (depth++ > maxDepth) {
           const next = this.queue[0];
           throw new AutoloopRoutingError(
@@ -577,10 +682,20 @@ export class AutoloopRunner extends EventEmitter {
         }
         const env = this.queue.shift();
         if (!env) break;
+        // A chat is answered once its turn and the runner-bound controls that
+        // turn emitted are handled, before any other turn starts.
+        if (env.to !== 'runner') this.releaseHandledChats();
+        this.drainFailedOn = env;
         await this.handleOne(env);
+        this.drainFailedOn = null;
       }
+    } catch (err) {
+      failure = { err };
+      throw err;
     } finally {
       this.draining = false;
+      this.settleChatWaiters(failure);
+      this.drainFailedOn = null;
     }
   }
 
@@ -649,20 +764,31 @@ export class AutoloopRunner extends EventEmitter {
       throw err;
     }
     if (tracked) {
-      if (this.terminationStarted) return;
+      if (this.terminationStarted) {
+        // Handed over, but the run stopped under it: the marker becomes a notice.
+        this.noteChat(env, 'unconfirmed');
+        return;
+      }
       const timeout = replies.find((r) => r.type === 'send_timeout');
       if (timeout?.type === 'send_timeout') {
         const queuedTerminate = this.queue.find((m) => m.type === 'terminate');
         if (queuedTerminate?.type === 'terminate') {
+          this.noteChat(env, 'unconfirmed');
           await this.terminate(queuedTerminate.payload.reason);
           return;
         }
         // Pause before anything queued behind this chat is handed over.
         this.applySendTimeout(timeout.payload);
-      } else if (this.committedInput.inFlightChat?.msg_id === env.msg_id) {
-        // A refused clear leaves the marker; it later becomes a conservative notice.
-        this.commitInput({ ...this.committedInput, inFlightChat: null });
+        this.noteChat(env, 'send_timeout');
+      } else {
+        if (this.committedInput.inFlightChat?.msg_id === env.msg_id) {
+          // A refused clear leaves the marker; it later becomes a conservative notice.
+          this.commitInput({ ...this.committedInput, inFlightChat: null });
+        }
+        this.noteChat(env, 'completed');
       }
+    } else {
+      this.noteChat(env, 'completed');
     }
     for (const r of replies) {
       validateMessage(r);
@@ -670,6 +796,7 @@ export class AutoloopRunner extends EventEmitter {
       // progress. Letting it renew the lease would make a timeout extend the
       // run whose lack of progress caused it.
       if (r.type !== 'send_timeout') this.recordActivity('agent_progress');
+      this.agentMessages.add(r);
       this.queue.push(r);
     }
   }
@@ -826,6 +953,20 @@ export class AutoloopRunner extends EventEmitter {
   }
 
   /**
+   * Count a message lost while parked. The `error` event fires alongside this,
+   * but an event is easy to miss in a long run: keeping the count on the state
+   * means a pause that lost messages still shows up in `autoloopStatus`.
+   */
+  private noteParkedDrop(kind: 'parked' | 'incoming'): void {
+    const prev = this.state.parked_drops;
+    this.state.parked_drops = {
+      parked: (prev?.parked ?? 0) + (kind === 'parked' ? 1 : 0),
+      incoming: (prev?.incoming ?? 0) + (kind === 'incoming' ? 1 : 0),
+      last_at: new Date().toISOString(),
+    };
+  }
+
+  /**
    * Park an agent-bound message during a pause. When the buffer is full the
    * oldest message that is not accepted chat is evicted; accepted chat is
    * never dropped.
@@ -836,6 +977,7 @@ export class AutoloopRunner extends EventEmitter {
       const evict = this.pausedBuffer.findIndex((m) => !accepted.has(m.msg_id));
       if (evict >= 0) {
         this.pausedBuffer.splice(evict, 1);
+        this.noteParkedDrop('parked');
         this.emit('error', new Error(`pausedBuffer exceeded ${MAX_PAUSED_BUFFER}; dropping oldest parked message`));
       } else {
         // The acceptance bound equals the buffer bound, so a full buffer of
@@ -843,11 +985,13 @@ export class AutoloopRunner extends EventEmitter {
         if (accepted.has(env.msg_id)) {
           throw new AutoloopRoutingError('pausedBuffer full of accepted chat while parking accepted chat', env);
         }
+        this.noteParkedDrop('incoming');
         this.emit('error', new Error('pausedBuffer full of accepted chat; dropping incoming parked message'));
         return;
       }
     }
     this.pausedBuffer.push(env);
+    this.noteChat(env, 'parked');
   }
 
   // ─── Accepted-chat checkpoint ──────────────────────────────────────────────
@@ -940,7 +1084,7 @@ export class AutoloopRunner extends EventEmitter {
     this.recentPushes.push({ key, ts: now });
 
     this.state.push_log_count++;
-    this.emit('push', { level: p.level, summary: p.summary, detail: p.detail, channel: p.channel });
+    this.emit('push', { level: p.level, summary: p.summary, detail: p.detail, channel: p.channel }, env);
     await this.config.notifyUser(p.level, p.summary, p.detail, p.channel);
   }
 

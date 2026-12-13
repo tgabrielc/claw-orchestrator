@@ -9,17 +9,21 @@
 import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
-import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 const mockSpawn = vi.fn();
+// `codex mcp list --json`, which a session with mcpServers runs at start: none configured unless a test says so.
+const mockExec = vi.fn(async (..._args: unknown[]) => ({ stdout: '[]', stderr: '' }));
 vi.mock('../engine-spawn.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../engine-spawn.js')>()),
   spawnEngine: (...args: unknown[]) => mockSpawn(...args),
+  execEngine: (...args: unknown[]) => mockExec(...args),
 }));
 
 const { PersistentCodexSession } = await import('../persistent-codex-session.js');
+const { getModelPricing } = await import('../models.js');
 
 function createMockProcess() {
   const proc = new EventEmitter() as EventEmitter & {
@@ -40,7 +44,8 @@ function createMockProcess() {
     },
   };
   proc.kill = vi.fn();
-  proc.pid = 4242;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.exitCode = null;
   return proc;
 }
@@ -59,11 +64,44 @@ function runTurn(proc: ReturnType<typeof createMockProcess>, threadId: string) {
 const codexHome = mkdtempSync(join(tmpdir(), 'clawo-codexhome-'));
 const originalCodexHome = process.env.CODEX_HOME;
 
+/** Where `writeRollout` puts a thread's rollout. */
+function rolloutPath(threadId: string): string {
+  return join(codexHome, 'sessions', '2026', '08', '15', `rollout-2026-08-15T20-10-40-${threadId}.jsonl`);
+}
+
 /** Write a rollout file where the session's lookup will find it. */
 function writeRollout(threadId: string, lines: string[]): void {
-  const dir = join(codexHome, 'sessions', '2026', '08', '15');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, `rollout-2026-08-15T20-10-40-${threadId}.jsonl`), lines.join('\n'));
+  mkdirSync(join(codexHome, 'sessions', '2026', '08', '15'), { recursive: true });
+  writeFileSync(rolloutPath(threadId), lines.join('\n'));
+}
+
+/** Rollout lines as codex 0.172.0 writes them: a thread's running total, a sub-agent it started, the model of a turn. */
+const rolloutTotal = (input: number, cached: number, output: number) =>
+  JSON.stringify({
+    type: 'event_msg',
+    payload: {
+      type: 'token_count',
+      info: {
+        total_token_usage: {
+          input_tokens: input,
+          cached_input_tokens: cached,
+          output_tokens: output,
+          reasoning_output_tokens: 0,
+        },
+      },
+    },
+  });
+const subAgentStarted = (threadId: string) =>
+  JSON.stringify({
+    type: 'event_msg',
+    payload: { type: 'item_completed', item: { type: 'SubAgentActivity', kind: 'started', agent_thread_id: threadId } },
+  });
+const turnModel = (model: string) => JSON.stringify({ type: 'turn_context', payload: { model } });
+
+/** USD at a model's registry rates; Codex's `input` holds the cached reads. */
+function usd(model: string, input: number, cached: number, output: number): number {
+  const p = getModelPricing(model, 'gpt-5.5');
+  return ((input - cached) * p.input + cached * (p.cached ?? 0) + output * p.output) / 1_000_000;
 }
 
 afterAll(() => {
@@ -124,14 +162,14 @@ describe('PersistentCodexSession', () => {
     expect(resumed).toContain('resume');
     expect([policy(first), policy(resumed)]).toEqual([['approval_policy="never"'], ['approval_policy="never"']]);
     await session.stop();
-    // a sandboxed session (the default: bypass, workspace-write) keeps codex's own policy
+    // a sandboxed session (the default: bypass, workspace-write) is told 'never' too: nothing in exec can answer a request
     mockSpawn.mockClear();
     const plain = new PersistentCodexSession({ name: 'test', cwd: '/tmp', permissionMode: 'bypassPermissions' });
     await plain.start();
     const p = plain.send('hi', { waitForComplete: true });
     setTimeout(() => runTurn(mockProc, 'thread-2'), 10);
     await p;
-    expect(policy(mockSpawn.mock.calls[0][1] as string[])).toEqual([]);
+    expect(policy(mockSpawn.mock.calls[0][1] as string[])).toEqual(['approval_policy="never"']);
     await plain.stop();
   });
 
@@ -192,6 +230,89 @@ describe('PersistentCodexSession', () => {
     expect(secondArgs.slice(0, 3)).toEqual(['exec', 'resume', 'thread-7']);
     expect(secondArgs.at(-1)).toBe('-');
     expect(secondProc.stdin.written).toBe('again');
+  });
+
+  // Measured on 0.172.0: `-c mcp_servers.<name>.…` loads the server for the run,
+  // and without an approval mode its tool fails "requires approval, but approval
+  // policy is never".
+  it('passes mcpServers as -c overrides on every turn, before codexConfig, and to its short-lived app-server', async () => {
+    const session = new PersistentCodexSession({
+      name: 'test',
+      cwd: '/tmp',
+      mcpServers: { probe: { command: 'node', args: ['s.mjs'] } },
+      codexConfig: { 'mcp_servers.probe.startup_timeout_sec': 30 },
+    });
+    await session.start();
+    const expected = [
+      '-c',
+      'mcp_servers.probe.command="node"',
+      '-c',
+      'mcp_servers.probe.args=["s.mjs"]',
+      '-c',
+      'mcp_servers.probe.default_tools_approval_mode="approve"',
+      '-c',
+      'mcp_servers.probe.startup_timeout_sec=30',
+    ];
+    const contains = (args: string[]) => {
+      const at = args.indexOf(expected[1]) - 1;
+      return at >= 0 && expected.every((v, i) => args[at + i] === v);
+    };
+
+    const first = session.send('hi', { waitForComplete: true });
+    setTimeout(() => runTurn(mockProc, 'thread-mcp'), 10);
+    await first;
+    expect(contains(mockSpawn.mock.calls[0][1] as string[])).toBe(true);
+
+    const secondProc = createMockProcess();
+    mockSpawn.mockReturnValueOnce(secondProc);
+    const second = session.send('again', { waitForComplete: true });
+    setTimeout(() => runTurn(secondProc, 'thread-mcp'), 10);
+    await second;
+    const resumed = mockSpawn.mock.calls[1][1] as string[];
+    expect(resumed.slice(0, 3)).toEqual(['exec', 'resume', 'thread-mcp']);
+    expect(contains(resumed)).toBe(true);
+    expect(contains(session.codexClientOptions().args)).toBe(true);
+    session.stop();
+  });
+
+  // Measured on 0.172.0: `-c mcp_servers.docs.url=…` over a `[mcp_servers.docs]` of config.toml
+  // keeps that table's bearer_token_env_var, env, enabled and enabled_tools.
+  it('refuses, before any turn, an MCP server named like one of Codex’s own configuration', async () => {
+    mockExec.mockResolvedValueOnce({ stdout: JSON.stringify([{ name: 'docs' }]), stderr: '' });
+    const session = new PersistentCodexSession({
+      name: 'test',
+      cwd: '/tmp',
+      codexProfile: 'work',
+      mcpServers: { docs: { url: 'https://mcp.example.com/mcp' } },
+    });
+    await expect(session.start()).rejects.toThrow(
+      /mcpServers\.docs: Codex's own configuration has an MCP server named docs/,
+    );
+    expect(mockExec).toHaveBeenLastCalledWith(
+      'codex',
+      ['--profile', 'work', 'mcp', 'list', '--json'],
+      expect.objectContaining({ cwd: '/tmp' }),
+    );
+    expect(mockSpawn).not.toHaveBeenCalled();
+    session.stop();
+  });
+
+  it('approves only the read-only tools of mcpServers on a read-only session', async () => {
+    const session = new PersistentCodexSession({
+      name: 'test',
+      cwd: '/tmp',
+      sandboxMode: 'read-only',
+      mcpServers: { probe: { url: 'http://127.0.0.1:9/mcp' } },
+    });
+    await session.start();
+    const p = session.send('hi', { waitForComplete: true });
+    setTimeout(() => runTurn(mockProc, 'thread-ro'), 10);
+    await p;
+    const args = mockSpawn.mock.calls[0][1] as string[];
+    expect(args).toContain('mcp_servers.probe.url="http://127.0.0.1:9/mcp"');
+    expect(args).toContain('mcp_servers.probe.default_tools_approval_mode="writes"');
+    expect(args).not.toContain('mcp_servers.probe.default_tools_approval_mode="approve"');
+    session.stop();
   });
 
   // On Windows `codex` is an npm .cmd shim run through cmd.exe, which cuts an
@@ -277,6 +398,25 @@ describe('PersistentCodexSession', () => {
     expect(args2).toContain('sandbox_mode="read-only"');
   });
 
+  it("asks for no approval on any turn: codex exec takes the user's policy from 0.174 on", async () => {
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp', sandboxMode: 'read-only' });
+    await session.start();
+    const p1 = session.send('first', { waitForComplete: true });
+    setTimeout(() => runTurn(mockProc, 'thread-ap'), 10);
+    await p1;
+    const proc2 = createMockProcess();
+    mockSpawn.mockReturnValue(proc2);
+    const p2 = session.send('second', { waitForComplete: true });
+    setTimeout(() => runTurn(proc2, 'thread-ap'), 10);
+    await p2;
+    for (const call of mockSpawn.mock.calls.slice(0, 2)) {
+      const args = call[1] as string[];
+      const i = args.indexOf('approval_policy="never"');
+      expect(i).toBeGreaterThan(0);
+      expect(args[i - 1]).toBe('-c');
+    }
+  });
+
   it('restates workspace-write on resume so write sessions are unaffected', async () => {
     const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
     await session.start();
@@ -329,7 +469,7 @@ describe('PersistentCodexSession', () => {
     await p;
 
     const argv = mockSpawn.mock.calls[0][1] as string[];
-    const ci = argv.indexOf('-c');
+    const ci = argv.findIndex((a, i) => a === '-c' && argv[i + 1]?.startsWith('model_reasoning_effort='));
     expect(ci).toBeGreaterThanOrEqual(0);
     expect(argv[ci + 1]).toBe('model_reasoning_effort=max');
     session.stop();
@@ -346,7 +486,7 @@ describe('PersistentCodexSession', () => {
     await p;
 
     const argv = mockSpawn.mock.calls[0][1] as string[];
-    expect(argv[argv.indexOf('-c') + 1]).toBe('model_reasoning_effort=ultra');
+    expect(argv).toContain('model_reasoning_effort=ultra');
     session.stop();
   });
 
@@ -453,7 +593,7 @@ describe('PersistentCodexSession', () => {
     await p;
 
     const argv = mockSpawn.mock.calls[0][1] as string[];
-    expect(argv).not.toContain('-c');
+    expect(argv.some((a) => a.startsWith('model_reasoning_effort'))).toBe(false);
     session.stop();
   });
 
@@ -916,20 +1056,76 @@ describe('PersistentCodexSession', () => {
     session.stop();
   });
 
-  // The openai-compat auto-compaction gate calls compact() and discards the
-  // result, so a one-shot engine's inability to compact was invisible: the
-  // thread grew until the CLI refused it with nothing in the log explaining why.
-  it('warns once on the log channel when asked to compact', async () => {
+  // The same cumulative report is what the turn is billed from, and an earlier sub-agent's
+  // rollout holds its whole total: priced from nothing, a resumed session's first turn billed
+  // the thread's history and every sub-agent it had ever started.
+  it("bills a resumed thread's own turns only: its history and its earlier sub-agents are the baseline", async () => {
+    const thread = '019af0bb-0000-7000-8000-0000000000a1';
+    const oldSub = '019af0bb-0000-7000-8000-0000000000b2';
+    const newSub = '019af0bb-0000-7000-8000-0000000000c3';
+    // As codex writes a rollout: every line ends with a newline (the trailing ''), and a thread
+    // that goes on appends to it. A sub-agent's rollout is read from where the last reading stopped.
+    writeRollout(thread, [turnModel('gpt-5.5'), subAgentStarted(oldSub), rolloutTotal(200_000, 50_000, 4_000), '']);
+    writeRollout(oldSub, [turnModel('gpt-5.4-mini'), rolloutTotal(900_000, 0, 9_000), '']);
+    const session = new PersistentCodexSession({
+      name: 'test',
+      cwd: '/tmp',
+      model: 'gpt-5.5',
+      resumeSessionId: thread,
+    });
+    await session.start();
+    expect(session.getStats()).toMatchObject({ tokensIn: 0, tokensOut: 0, costUsd: 0 });
+
+    const p = session.send('continue', { waitForComplete: true });
+    setTimeout(() => {
+      // The turn as codex records it: the main thread goes on, starts a sub-agent and takes the earlier one up again.
+      appendFileSync(
+        rolloutPath(thread),
+        `${[subAgentStarted(newSub), subAgentStarted(oldSub), rolloutTotal(250_000, 60_000, 5_000)].join('\n')}\n`,
+      );
+      writeRollout(newSub, [turnModel('gpt-5.4-mini'), rolloutTotal(100_000, 0, 1_000), '']);
+      appendFileSync(rolloutPath(oldSub), `${rolloutTotal(950_000, 0, 9_500)}\n`);
+      mockProc.stdout.push(
+        JSON.stringify({
+          type: 'turn.completed',
+          usage: { input_tokens: 250_000, cached_input_tokens: 60_000, output_tokens: 5_000 },
+        }) + '\n',
+      );
+      mockProc.stdout.push(null);
+      mockProc.emit('close', 0);
+    }, 10);
+    await p;
+
+    const own =
+      usd('gpt-5.5', 50_000, 10_000, 1_000) +
+      usd('gpt-5.4-mini', 100_000, 0, 1_000) +
+      usd('gpt-5.4-mini', 50_000, 0, 500);
+    expect(session.getCost().totalUsd).toBeCloseTo(own, 10);
+    expect(session.getStats()).toMatchObject({ tokensIn: 200_000, cachedTokens: 10_000, tokensOut: 2_500 });
+    session.stop();
+  });
+
+  // Compaction runs on a short-lived app-server that loads the thread; before
+  // the first turn there is no thread, and an ephemeral one cannot be loaded.
+  // Either is said in the outcome, with no process started.
+  it('reports nothing to compact before the first turn, and on an ephemeral thread, without spawning', async () => {
     const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
     await session.start();
-    const logs: string[] = [];
-    session.on('log', (line: string) => logs.push(line));
-
-    await session.compact();
-    await session.compact();
-
-    expect(logs.filter((l) => l.includes('does not support compaction'))).toHaveLength(1);
+    expect(await session.compactDetailed()).toMatchObject({ ok: false, note: expect.stringMatching(/first message/) });
+    const compacted = await session.compact();
+    expect(compacted.event.is_error).toBe(true);
     session.stop();
+
+    const ephemeral = new PersistentCodexSession({
+      name: 'eph',
+      cwd: '/tmp',
+      noSessionPersistence: true,
+      resumeSessionId: '01a2210c-e7ad-7b93-bdd3-a2f233145aef',
+    });
+    await ephemeral.start();
+    expect(await ephemeral.compactDetailed()).toMatchObject({ ok: false, note: expect.stringMatching(/ephemeral/) });
+    expect(mockSpawn).not.toHaveBeenCalled();
+    ephemeral.stop();
   });
 
   // `turns` counts turns that reached the engine; `turnsSucceeded` counts the ones
@@ -1030,6 +1226,46 @@ describe('PersistentCodexSession — codex 0.171 flags', () => {
     const outPath = lastMessagePath(mockSpawn.mock.calls[0][1] as string[])!;
     expect(existsSync(outPath)).toBe(false);
     expect((mockSpawn.mock.calls[0][1] as string[]).at(-1)).toBe('-');
+    session.stop();
+  });
+
+  // Measured on 0.172.0: a command arrives as `item.started` (in_progress) and then
+  // `item.completed` with its exit code; a file change only as `item.completed`.
+  it('reports a tool call when it starts and ends it when it completes', async () => {
+    const session = new PersistentCodexSession({ name: 'test', cwd: '/tmp' });
+    await session.start();
+    const seen: Array<[string, unknown]> = [];
+    const p = session.send('run it', {
+      waitForComplete: true,
+      callbacks: {
+        onToolUse: (e) => seen.push(['use', (e as { item: unknown }).item]),
+        onToolResult: (e) => seen.push(['result', (e as { item: unknown }).item]),
+      },
+    });
+    const started = { id: 'item_1', type: 'command_execution', command: 'ls', exit_code: null, status: 'in_progress' };
+    const done = { id: 'item_1', type: 'command_execution', command: 'ls', exit_code: 2, status: 'failed' };
+    const change = { id: 'item_2', type: 'file_change', changes: [{ path: 'a.ts', kind: 'add' }] };
+    setTimeout(() => {
+      mockProc.stdout.push(JSON.stringify({ type: 'thread.started', thread_id: 'thread-tools' }) + '\n');
+      mockProc.stdout.push(JSON.stringify({ type: 'item.started', item: started }) + '\n');
+      mockProc.stdout.push(JSON.stringify({ type: 'item.started', item: { id: 'item_9', type: 'reasoning' } }) + '\n');
+      mockProc.stdout.push(JSON.stringify({ type: 'item.completed', item: done }) + '\n');
+      mockProc.stdout.push(JSON.stringify({ type: 'item.completed', item: change }) + '\n');
+      mockProc.stdout.push(
+        JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'ok' } }) + '\n',
+      );
+      mockProc.stdout.push(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1 } }) + '\n');
+      mockProc.stdout.push(null);
+      mockProc.emit('close', 0);
+    }, 10);
+    await p;
+    expect(seen).toEqual([
+      ['use', started],
+      ['result', done],
+      ['use', change],
+      ['result', change],
+    ]);
+    expect(session.getStats()).toMatchObject({ toolCalls: 2, toolErrors: 1 });
     session.stop();
   });
 
@@ -1211,6 +1447,34 @@ describe('PersistentCodexSession — codex 0.171 flags', () => {
     await p;
     // 89,436 - 59,445 = 29,991 → 12% of 258,400, not 35% from the whole total.
     expect(session.getStats().contextPercent).toBe(12);
+    session.stop();
+  });
+
+  it("bills a fork's first turn beyond the source thread's total, not the history it carries", async () => {
+    writeRollout('fork-src-bill', [turnModel('gpt-5.5'), rolloutTotal(59_445, 40_000, 1_000)]);
+    const session = new PersistentCodexSession({
+      name: 'test',
+      cwd: '/tmp',
+      model: 'gpt-5.5',
+      resumeSessionId: 'fork-src-bill',
+      forkSession: true,
+    });
+    await session.start();
+    const p = session.send('what number?', { waitForComplete: true });
+    setTimeout(() => {
+      mockProc.stdout.push(JSON.stringify({ type: 'thread.started', thread_id: 'fork-new-bill' }) + '\n');
+      mockProc.stdout.push(
+        JSON.stringify({
+          type: 'turn.completed',
+          usage: { input_tokens: 89_436, cached_input_tokens: 59_000, output_tokens: 1_200 },
+        }) + '\n',
+      );
+      mockProc.stdout.push(null);
+      mockProc.emit('close', 0);
+    }, 10);
+    await p;
+    expect(session.getCost().totalUsd).toBeCloseTo(usd('gpt-5.5', 29_991, 19_000, 200), 10);
+    expect(session.getStats()).toMatchObject({ tokensIn: 29_991, cachedTokens: 19_000, tokensOut: 200 });
     session.stop();
   });
 });

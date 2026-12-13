@@ -11,7 +11,7 @@
  *   - Consistent lifecycle semantics (start/stop/pause/resume)
  */
 
-import { spawnEngine } from './engine-spawn.js';
+import { killEngineTree, spawnEngine } from './engine-spawn.js';
 import * as readline from 'node:readline';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -20,7 +20,7 @@ import * as path from 'node:path';
 import type { SessionConfig, SessionSendOptions, StreamEvent, TurnResult } from './types.js';
 import { estimateTokens } from './models.js';
 import { sanitizeSecrets } from './sanitize.js';
-import { SESSION_EVENT } from './constants.js';
+import { SESSION_EVENT, TURN_TIMEOUT_MS } from './constants.js';
 import { BaseOneShotSession } from './base-oneshot-session.js';
 
 /**
@@ -114,7 +114,7 @@ export class PersistentGeminiSession extends BaseOneShotSession {
 
     if (this.options.model) args.push('--model', this.options.model);
 
-    const timeout = options.timeout || 300_000;
+    const timeout = options.timeout || TURN_TIMEOUT_MS;
 
     return new Promise<TurnResult>((resolve, reject) => {
       const resultText = { value: '' };
@@ -133,7 +133,7 @@ export class PersistentGeminiSession extends BaseOneShotSession {
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
-          proc.kill('SIGTERM');
+          killEngineTree(proc);
           reject(new Error('Timeout waiting for Gemini response'));
         }
       }, timeout);

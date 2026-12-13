@@ -11,6 +11,7 @@ import {
   resolveProvider,
   getModelList,
   getContextWindow,
+  knownContextWindow,
   getModelPricing,
   overrideModelPricing,
   _resetPricingOverrides,
@@ -138,6 +139,14 @@ describe('resolveEngineAndModel', () => {
 
   it('uses pattern fallback for unknown models', () => {
     expect(resolveEngineAndModel('gemini-future')).toEqual({ engine: 'gemini', model: 'gemini-future' });
+    // agy's own forms go to agy, not to the legacy Gemini CLI: a custom-model URL, and a registered agy model
+    // with its effort in the slug, as `agy models` lists them.
+    expect(resolveEngineAndModel('gemini-api://gemini-4-carbon')).toEqual({
+      engine: 'agy',
+      model: 'gemini-api://gemini-4-carbon',
+    });
+    expect(resolveEngineAndModel('gemini-4-neon-high')).toEqual({ engine: 'agy', model: 'gemini-4-neon-high' });
+    expect(resolveEngineAndModel('gemini-future-high')).toEqual({ engine: 'gemini', model: 'gemini-future-high' });
     expect(resolveEngineAndModel('gpt-6')).toEqual({ engine: 'codex', model: 'gpt-6' });
     expect(resolveEngineAndModel('composer-3')).toEqual({ engine: 'cursor', model: 'composer-3' });
   });
@@ -232,6 +241,13 @@ describe('getContextWindow', () => {
   it('returns 200k default for unknown models', () => {
     expect(getContextWindow('unknown-model')).toBe(200_000);
   });
+
+  it('knownContextWindow says when the window is only that default', () => {
+    expect(knownContextWindow('unknown-model')).toBeUndefined();
+    expect(knownContextWindow('anthropic/claude-sonnet-5-5')).toBe(1_000_000);
+    expect(knownContextWindow('claude-haiku-4-5')).toBe(200_000);
+    expect(knownContextWindow('unknown-model[1m]')).toBe(1_000_000);
+  });
 });
 
 describe("Claude Code's [1m] model suffix", () => {
@@ -268,8 +284,8 @@ describe('getModelPricing', () => {
   it('falls back to default model for unknown', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const p = getModelPricing('unknown-model');
-    // Should fall back to claude-sonnet-4-6
-    expect(p.input).toBe(3);
+    // Falls back to the current Sonnet, claude-sonnet-5-5
+    expect(p.input).toBe(2);
     warnSpy.mockRestore();
   });
 
@@ -562,8 +578,8 @@ describe('registry covers what the engines actually offer', () => {
   // this file exists to catch: all three GPT-5.6 tiers were repriced after
   // launch and this file kept the launch numbers, over-reporting Luna by 5x.
   it('prices the GPT-5.6 tiers at the current published rates, not the launch ones', () => {
-    expect(getModelPricing('gpt-5.6-sol')).toMatchObject({ input: 4, output: 20, cached: 0.4 });
-    expect(getModelPricing('gpt-5.6')).toMatchObject({ input: 4, output: 20, cached: 0.4 });
+    expect(getModelPricing('gpt-5.6-sol')).toMatchObject({ input: 5, output: 30, cached: 0.5 });
+    expect(getModelPricing('gpt-5.6')).toMatchObject({ input: 5, output: 30, cached: 0.5 });
     expect(getModelPricing('gpt-5.6-terra')).toMatchObject({ input: 2, output: 12, cached: 0.2 });
     expect(getModelPricing('gpt-5.6-luna')).toMatchObject({ input: 0.2, output: 1.2, cached: 0.02 });
   });

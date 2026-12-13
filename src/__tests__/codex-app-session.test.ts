@@ -10,12 +10,18 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Readable } from 'node:stream';
+import { toolStream } from './helpers/tool-stream.js';
 
 const mockSpawn = vi.fn();
+// `codex mcp list --json`, which a session with mcpServers runs at start: none configured unless a test says so.
+const mockExec = vi.fn(async (..._args: unknown[]) => ({ stdout: '[]', stderr: '' }));
 vi.mock('../engine-spawn.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../engine-spawn.js')>()),
   spawnEngine: (...args: unknown[]) => mockSpawn(...args),
+  execEngine: (...args: unknown[]) => mockExec(...args),
 }));
 
 const { PersistentCodexAppServerSession } = await import('../persistent-codex-app-session.js');
@@ -39,7 +45,8 @@ function createMockProc(responder: (msg: WrittenMsg) => Record<string, unknown> 
   proc.stdout = new Readable({ read() {} });
   proc.stderr = new EventEmitter();
   proc.kill = vi.fn();
-  proc.pid = 7777;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.written = written;
   proc.stdin = Object.assign(new EventEmitter(), {
     writable: true,
@@ -118,6 +125,86 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
     expect(session.codexThreadId).toBe('t1');
   });
 
+  // Measured on 0.172.0: `codex app-server -c mcp_servers.<name>.…` gives the
+  // thread the server, and its tool runs on a turn.
+  it('gives the app-server the session’s mcpServers as -c overrides, approved', async () => {
+    const proc = createMockProc(defaultResponder());
+    mockSpawn.mockReturnValue(proc);
+    const session = new PersistentCodexAppServerSession({
+      name: 't',
+      cwd: '/tmp',
+      engine: 'codex-app',
+      mcpServers: { probe: { command: 'node', env: { K: 'v' } } },
+    });
+    await session.start();
+    const args = mockSpawn.mock.calls[0][1] as string[];
+    expect(args.slice(0, 3)).toEqual(['app-server', '--listen', 'stdio://']);
+    // The server's env is in a launch file: the app-server starts it through clawo's launcher.
+    expect(args.join(' ')).not.toContain('"K"="v"');
+    for (const v of [
+      `mcp_servers.probe.command=${JSON.stringify(process.execPath)}`,
+      'mcp_servers.probe.default_tools_approval_mode="approve"',
+    ]) {
+      expect(args[args.indexOf(v) - 1]).toBe('-c');
+    }
+    session.stop();
+  });
+
+  // No one stops a session whose start failed: the start ends its app-server and
+  // removes the launch files that carry the servers' env. So does the process ending.
+  it('removes the files of its MCP servers’ env when the start fails or the app-server exits', async () => {
+    const launchFile = (args: string[]): string => {
+      const a = args.find((x) => x.startsWith('mcp_servers.probe.args='))!;
+      return (JSON.parse(a.slice('mcp_servers.probe.args='.length)) as string[])[1];
+    };
+    const config = {
+      name: 't',
+      cwd: '/tmp',
+      engine: 'codex-app' as const,
+      mcpServers: { probe: { command: 'node', env: { K: 'v' } } },
+    };
+
+    const refusing = createMockProc((msg) =>
+      msg.method === 'thread/start' ? { __rpcError: 'model is not supported' } : {},
+    );
+    // No pid: the stop signals the mock alone, never a process group of this machine.
+    (refusing as { pid?: number }).pid = undefined;
+    mockSpawn.mockReturnValue(refusing);
+    const failed = new PersistentCodexAppServerSession(config);
+    await expect(failed.start()).rejects.toThrow(/model is not supported/);
+    const file = launchFile(mockSpawn.mock.calls[0][1] as string[]);
+    expect(fs.existsSync(path.dirname(file))).toBe(false);
+    expect(refusing.kill).toHaveBeenCalledWith('SIGTERM');
+
+    const proc = createMockProc(defaultResponder());
+    mockSpawn.mockReturnValue(proc);
+    const session = new PersistentCodexAppServerSession(config);
+    await session.start();
+    const live = launchFile(mockSpawn.mock.calls[1][1] as string[]);
+    expect(fs.existsSync(live)).toBe(true);
+    proc.emit('exit', 1);
+    expect(fs.existsSync(path.dirname(live))).toBe(false);
+  });
+
+  it('refuses, before the app-server starts, an MCP server named like one of Codex’s own configuration', async () => {
+    mockSpawn.mockReset();
+    mockExec.mockResolvedValueOnce({ stdout: JSON.stringify([{ name: 'probe' }]), stderr: '' });
+    const session = new PersistentCodexAppServerSession({
+      name: 't',
+      cwd: '/tmp',
+      engine: 'codex-app',
+      mcpServers: { probe: { command: 'node' } },
+    });
+    await expect(session.start()).rejects.toThrow(/mcpServers\.probe: Codex's own configuration has an MCP server/);
+    expect(mockExec).toHaveBeenLastCalledWith(
+      'codex',
+      ['mcp', 'list', '--json'],
+      expect.objectContaining({ cwd: '/tmp' }),
+    );
+    expect(mockSpawn).not.toHaveBeenCalled();
+    session.stop();
+  });
+
   // With no model param the app-server runs the model in ~/.codex/config.toml
   // and names it in the thread/start response; bill that, not the default.
   it('prices a thread with no model as the model thread/start reports', async () => {
@@ -181,7 +268,7 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
     const session = await startSession(proc);
     await session.rollback(2);
     const list = proc.written.find((m) => m.method === 'thread/turns/list');
-    expect(list?.params).toEqual({ threadId: 't1', limit: 2, sortDirection: 'desc', itemsView: 'notLoaded' });
+    expect(list?.params).toEqual({ threadId: 't1', limit: 2, sortDirection: 'desc', itemsView: 'summary' });
     const revert = proc.written.find((m) => m.method === 'thread/revert');
     expect(revert?.params).toEqual({ threadId: 't1', beforeTurnId: 'turn-b' });
     expect(proc.written.some((m) => m.method === 'thread/rollback')).toBe(false);
@@ -317,6 +404,27 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
     expect(session.getStats().turnsSucceeded).toBe(0);
   });
 
+  it("says why a turn failed when the server said, and keeps the server's code", async () => {
+    const proc = createMockProc(defaultResponder());
+    const session = await startSession(proc);
+    const p = session.send('do it', { waitForComplete: true });
+    const message = "You've hit your usage limit. Upgrade to Plus to continue using Codex, or try again at 3:05 PM.";
+    setTimeout(() => {
+      proc.stdout.push(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'turn/completed',
+          params: {
+            threadId: 't1',
+            turn: { id: 'turnY', status: 'failed', error: { message, codexErrorInfo: 'usageLimitExceeded' } },
+          },
+        }) + '\n',
+      );
+    }, 5);
+    await expect(p).rejects.toThrow(`Codex app-server turn failed: ${message}`);
+    expect(session.lastError).toMatchObject({ message, code: 'usageLimitExceeded' });
+  });
+
   // The engine's TurnStatus is `completed | interrupted | failed | inProgress`, and
   // `interrupt()` on this class produces `interrupted` on purpose. Testing for the
   // absence of `failed` counted a cancelled turn as a success.
@@ -421,6 +529,67 @@ describe('PersistentCodexAppServerSession v2 RPCs', () => {
     const resume = proc.written.find((m) => m.method === 'thread/resume');
     // The session never reads the returned turns, so the server need not load them.
     expect(resume?.params).toMatchObject({ threadId: 't-prev', excludeTurns: true });
+  });
+
+  it('counts only what a resumed thread spends from now on, not the turns it already had', async () => {
+    // The thread's rollout records 100,000 input tokens from before this session.
+    const home = fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'clawo-codex-home-'));
+    const dir = path.join(home, 'sessions', '2026', '11', '29');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'rollout-2026-11-29T10-00-00-t-prev.jsonl'),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 100_000, cached_input_tokens: 60_000, output_tokens: 4_000 },
+          },
+        },
+      }) + '\n',
+    );
+    const savedHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = home;
+    try {
+      const proc = createMockProc((msg) => {
+        if (msg.method === 'initialize') return {};
+        if (msg.method === 'thread/resume') return { thread: { id: 't-prev' } };
+        return {};
+      });
+      mockSpawn.mockReturnValue(proc);
+      const session = new PersistentCodexAppServerSession({
+        name: 't',
+        cwd: '/tmp',
+        engine: 'codex-app',
+        model: 'gpt-5.5',
+        resumeSessionId: 't-prev',
+      });
+      await session.start();
+      // The first report after the resume: the thread's total, this turn's 3,000 tokens on top.
+      proc.stdout.push(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'thread/tokenUsage/updated',
+          params: {
+            threadId: 't-prev',
+            turnId: 'turn9',
+            tokenUsage: {
+              total: { inputTokens: 103_000, cachedInputTokens: 61_000, outputTokens: 4_200, reasoningOutputTokens: 0 },
+              last: { inputTokens: 3_000, cachedInputTokens: 1_000, outputTokens: 200, reasoningOutputTokens: 0 },
+            },
+          },
+        }) + '\n',
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      const stats = session.getStats();
+      expect(stats.tokensIn).toBe(3_000);
+      expect(stats.cachedTokens).toBe(1_000);
+      expect(stats.tokensOut).toBe(200);
+    } finally {
+      if (savedHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = savedHome;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it('falls back to thread/start when thread/resume fails (stale id)', async () => {
@@ -618,7 +787,10 @@ describe('PersistentCodexAppServerSession — session options', () => {
   // `exec --add-dir` adds writable roots; the app-server has no such flag, and
   // a turn's `sandboxPolicy` replaces the thread's. It is built from the policy
   // `thread/start` reports, so the user's network access and roots survive.
-  it('adds addDir to the writable roots of the policy the thread reports, on workspace-write only', async () => {
+  // The thread opens read-only (a writable thread/start records the project as
+  // trusted in ~/.codex/config.toml) and gets the policy codex would build from
+  // [sandbox_workspace_write], which addDir then extends.
+  it('adds addDir to the writable roots of the policy built from the config, on workspace-write only', async () => {
     const reported = {
       type: 'workspaceWrite',
       writableRoots: ['/already'],
@@ -628,7 +800,10 @@ describe('PersistentCodexAppServerSession — session options', () => {
     };
     const proc = createMockProc((msg) => {
       if (msg.method === 'initialize') return {};
-      if (msg.method === 'thread/start') return { thread: { id: 't1' }, sandbox: reported };
+      if (msg.method === 'thread/start') return { thread: { id: 't1' }, sandbox: { type: 'readOnly' } };
+      if (msg.method === 'config/read') {
+        return { config: { sandbox_workspace_write: { writable_roots: ['/already'], network_access: true } } };
+      }
       return {};
     });
     mockSpawn.mockReturnValue(proc);
@@ -639,6 +814,11 @@ describe('PersistentCodexAppServerSession — session options', () => {
       addDir: ['/srv/a', '/srv/b'],
     });
     await session.start();
+    expect(proc.written.find((m) => m.method === 'thread/start')?.params?.sandbox).toBe('read-only');
+    expect(proc.written.find((m) => m.method === 'thread/settings/update')?.params).toEqual({
+      threadId: 't1',
+      sandboxPolicy: reported,
+    });
     await session.send('hi');
     await new Promise((r) => setTimeout(r, 5));
     expect(proc.written.find((m) => m.method === 'turn/start')?.params?.sandboxPolicy).toEqual({
@@ -758,6 +938,43 @@ describe('PersistentCodexAppServerSession — session options', () => {
     await p;
     expect(session.getStats().toolCalls).toBe(4);
     expect(session.getStats().toolErrors).toBe(1);
+  });
+
+  it('streams tool items to the send as they start and end, leaving out a sub-agent thread and the user shell', async () => {
+    const proc = createMockProc(defaultResponder());
+    const session = await startSession(proc);
+    const tools = toolStream();
+    const p = session.send('do it', { waitForComplete: true, callbacks: tools.callbacks });
+    setTimeout(() => {
+      const ours = (method: string, item: Record<string, unknown>) =>
+        push(proc, method, { threadId: 't1', turnId: 'x', item });
+      const cmd = { type: 'commandExecution', id: 'c1', command: 'npm test', status: 'inProgress' };
+      ours('item/started', cmd);
+      ours('item/started', { type: 'reasoning', id: 'r' });
+      push(proc, 'item/started', {
+        threadId: 'sub',
+        turnId: 's',
+        item: { type: 'commandExecution', id: 's1', command: 'ls' },
+      });
+      ours('item/completed', { ...cmd, status: 'failed', exitCode: 1, aggregatedOutput: 'FAIL' });
+      // An item reported only once it is over.
+      ours('item/completed', { type: 'fileChange', id: 'f1', changes: [{ path: 'a.ts', kind: 'update' }] });
+      ours('item/started', { type: 'commandExecution', id: 'u1', command: 'pwd', source: 'userShell' });
+      ours('item/completed', { type: 'agentMessage', id: 'a', text: 'done', phase: 'final_answer' });
+      push(proc, 'turn/completed', { threadId: 't1', turn: { id: 'x', status: 'completed' } });
+    }, 5);
+    await p;
+    expect(tools.streamed()).toEqual([
+      {
+        event: 'tool_use',
+        name: 'commandExecution',
+        id: 'c1',
+        input: { command: 'npm test', status: 'inProgress' },
+      },
+      { event: 'tool_result', name: 'commandExecution', id: 'c1', isError: true },
+      { event: 'tool_use', name: 'fileChange', id: 'f1', input: { changes: [{ path: 'a.ts', kind: 'update' }] } },
+      { event: 'tool_result', name: 'fileChange', id: 'f1' },
+    ]);
   });
 
   // Every agent message of a turn streams as deltas, commentary included. The

@@ -29,11 +29,13 @@
  * byte-identical argv.
  */
 import crossSpawn from 'cross-spawn';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { statSync } from 'node:fs';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { execFile, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { withoutServerCredential } from './kernel/secrets.js';
+import { LINEAGE_ENV, lineageEnvValue } from './workspace-lock.js';
 
 /** Extensions CreateProcess runs directly — everything else needs cmd.exe. */
 const DIRECT_EXEC_EXTS = new Set(['.exe', '.com']);
@@ -167,6 +169,43 @@ export function signalEngineGroup(child: ChildProcess, signal: NodeJS.Signals): 
 /** Engine processes told to stop, whether through `killEngineTree` or a direct `kill`. */
 const terminationRequested = new WeakSet<ChildProcess>();
 
+/**
+ * Engine processes `spawnEngine` started, by pid, until each closes: what
+ * `killEngineTreeOf` finds a session's process by, from the pid the session reports.
+ */
+const openEngines = new Map<number, ChildProcess>();
+
+function trackOpen(child: ChildProcess): ChildProcess {
+  const pid = child.pid;
+  if (pid === undefined) return child;
+  openEngines.set(pid, child);
+  child.once('close', () => {
+    if (openEngines.get(pid) === child) openEngines.delete(pid);
+  });
+  return child;
+}
+
+/**
+ * End the process tree of the engine process `pid`, one `spawnEngine` started
+ * and that has not closed: a turn asked to stop that is still running. A
+ * process already told to stop gets SIGKILL, as `EngineProcessSet.settle`
+ * gives it; any other, `killEngineTree`. False when no such process is open.
+ */
+export function killEngineTreeOf(pid: number): boolean {
+  const child = openEngines.get(pid);
+  if (!child) return false;
+  if (child.killed || terminationRequested.has(child)) {
+    try {
+      signalEngineGroup(child, 'SIGKILL');
+    } catch {
+      // Already exited.
+    }
+  } else {
+    killEngineTree(child);
+  }
+  return true;
+}
+
 function hasExited(child: ChildProcess): boolean {
   return child.exitCode !== null || child.signalCode !== null;
 }
@@ -209,9 +248,10 @@ export class EngineProcessSet {
    * told to stop is left alone.
    *
    * "Closed" means its output pipes closed too, so a process whose own
-   * children still hold them counts as running. SIGKILL reaches the process
-   * itself, not those children; when they keep running, the next turn fails
-   * here rather than starting beside them.
+   * children still hold them counts as running. SIGKILL goes to the engine's
+   * process group (`signalEngineGroup`; on Windows, to the process itself), so
+   * it reaches the children still in that group; when one outside it keeps
+   * running, the next turn fails here rather than starting beside it.
    */
   async settle(engine: string): Promise<void> {
     for (const child of [...this.live]) {
@@ -267,13 +307,40 @@ export function engineTmpDir(): string {
   return process.env.CLAWO_TMPDIR || tmpdir();
 }
 
-/** The environment an engine runs with: the given one (or the server's), minus the server's credential, PWD at cwd. */
+/**
+ * What an engine process of a session is told about the session: its member name, forum and
+ * endpoint (`CLAWO_MEMBER_*`), so a clawo it runs (`clawo msg`), its member MCP server and its
+ * engine's hooks act as that session.
+ */
+const sessionEnv = new AsyncLocalStorage<Readonly<Record<string, string>>>();
+
+/** Run `fn` as work of a session whose engine processes get `env` (`CLAWO_MEMBER_*`). */
+export function runWithSessionEnv<T>(env: Readonly<Record<string, string>> | undefined, fn: () => T): T {
+  return sessionEnv.run(env ?? {}, fn);
+}
+
+/** The variables that say which member a process acts for: never inherited, only given. */
+export const MEMBER_ENV_PREFIX = 'CLAWO_MEMBER_';
+
+/**
+ * The environment an engine runs with: the given one (or the server's), minus the server's credential, PWD at
+ * cwd, the lineage of the session it runs for (`CLAWO_WORKSPACE_LINEAGE`, src/workspace-lock.ts), that
+ * session's member variables, and `CLAWO_HEADLESS=1`: it is an engine clawo runs, never an agent at a terminal.
+ */
 function engineEnv(base: NodeJS.ProcessEnv | undefined, cwd: string | undefined): NodeJS.ProcessEnv {
   const env = withoutServerCredential(base ?? process.env);
+  // A member identity is given for the session the process runs for, never carried in from the
+  // environment clawo itself was started in (an agent's own, say).
+  for (const key of Object.keys(env)) if (key.startsWith(MEMBER_ENV_PREFIX)) delete env[key];
+  Object.assign(env, sessionEnv.getStore() ?? {});
+  env.CLAWO_HEADLESS = '1';
   // `cwd` moves the process but leaves the inherited PWD naming the parent's
   // directory, and some engines trust PWD: opencode resolves its project from
   // it, so a session started by a server ran in the server's directory.
   if (cwd) env.PWD = resolvePath(cwd);
+  // The session this process runs for, so a clawo it starts knows whose turn it works in.
+  const lineage = lineageEnvValue();
+  if (lineage) env[LINEAGE_ENV] = lineage;
   return env;
 }
 
@@ -300,9 +367,9 @@ export function spawnEngine(
     // The launcher is what gets spawned, so it decides whether this argv goes
     // through cmd.exe.
     const [head, ...rest] = launcher;
-    return crossSpawn(head, prepareArgs(head, [...rest, bin, ...args], env, cwd), { ...spawnOptions, env });
+    return trackOpen(crossSpawn(head, prepareArgs(head, [...rest, bin, ...args], env, cwd), { ...spawnOptions, env }));
   }
-  return crossSpawn(bin, prepareArgs(bin, args, env, cwd), { ...spawnOptions, env });
+  return trackOpen(crossSpawn(bin, prepareArgs(bin, args, env, cwd), { ...spawnOptions, env }));
 }
 
 export interface ExecEngineOptions {

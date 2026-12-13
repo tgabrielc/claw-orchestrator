@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { TURN_NOTE_RE } from '../turn-limits.js';
 import { EventEmitter } from 'node:events';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -27,6 +28,8 @@ import type {
 // ─── Mock ISession ──────────────────────────────────────────────────────────
 
 class MockSession extends EventEmitter implements ISession {
+  /** Its sends take `plan`. */
+  readonly planPerSend = true;
   sessionId?: string;
   conversationId?: string;
   threadId?: string;
@@ -89,9 +92,11 @@ class MockSession extends EventEmitter implements ISession {
   }
 
   async send(
-    message: string | unknown[],
+    sent: string | unknown[],
     options?: SessionSendOptions,
   ): Promise<TurnResult | { requestId: number; sent: boolean }> {
+    // The turn's limits note (turn-limits.test.ts) is left out of what the session records.
+    const message = typeof sent === 'string' ? sent.replace(TURN_NOTE_RE, '') : sent;
     this.sendCalls.push({ message, options });
     if (options?.waitForComplete === false) {
       return { requestId: 1, sent: true };
@@ -293,6 +298,8 @@ describe('SessionManager', () => {
   let mgr: InstanceType<typeof SessionManager>;
 
   beforeEach(() => {
+    // A standing forum of each test's own: messages to a session name do not wait for the next test's.
+    process.env.CLAWO_STANDING_FORUM = `fm-agents-sm-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     vi.useFakeTimers({ shouldAdvanceTime: true });
     mockSessions = [];
     createdConfigs = [];
@@ -692,6 +699,46 @@ describe('SessionManager', () => {
       ]);
     });
 
+    // Each message's text arrives with nothing between it and the one before.
+    it('starts the text after a tool call on a paragraph of its own, for every stream consumer', async () => {
+      await mgr.startSession({ name: 'joined', cwd: '/tmp' });
+      const mock = lastMock();
+      mock.send = async (message, options) => {
+        mock.sendCalls.push({ message, options });
+        options?.callbacks?.onText?.('Checking the file.');
+        options?.callbacks?.onToolUse?.({ tool: { name: 'Bash', input: {} } });
+        options?.callbacks?.onText?.('Done.');
+        return { text: 'Done.', event: { type: 'result' } };
+      };
+      const chunks: string[] = [];
+      const texts: unknown[] = [];
+      const out = await mgr.sendMessage('joined', 'test', {
+        onChunk: (c) => chunks.push(c),
+        onEvent: (e) => e.type === 'text' && texts.push(e.result),
+      });
+      expect(chunks).toEqual(['Checking the file.', '\n\nDone.']);
+      expect(texts).toEqual(chunks);
+      expect(out.output).toBe('Done.');
+    });
+
+    // Codex and Grok hand over their own events, each with a `type` of its own.
+    it('says tool_use / tool_result on an engine event that has a type of its own', async () => {
+      await mgr.startSession({ name: 'typed-events', cwd: '/tmp' });
+      const mock = lastMock();
+      mock.send = async (message, options) => {
+        mock.sendCalls.push({ message, options });
+        options?.callbacks?.onToolUse?.({ type: 'item.completed', item: { id: 'i1', type: 'command_execution' } });
+        options?.callbacks?.onToolResult?.({ type: 'tool_call_update', toolCallId: 'c1', status: 'completed' });
+        return { text: 'done', event: { type: 'result' } };
+      };
+      const events: Array<Record<string, unknown>> = [];
+      await mgr.sendMessage('typed-events', 'test', { onEvent: (e) => events.push(e) });
+      expect(events).toEqual([
+        { type: 'tool_use', item: { id: 'i1', type: 'command_execution' } },
+        { type: 'tool_result', toolCallId: 'c1', status: 'completed' },
+      ]);
+    });
+
     it('serializes concurrent sendMessage calls on the same session', async () => {
       // Two concurrent sends on the same session must NOT interleave —
       // PersistentClaudeSession's _streamCallbacks and TURN_COMPLETE listener
@@ -703,7 +750,7 @@ describe('SessionManager', () => {
 
       // Replace send() with a slow, instrumented version that logs entry/exit.
       mock.send = async (message) => {
-        const tag = String(message);
+        const tag = String(message).replace(TURN_NOTE_RE, '');
         log.push(`enter:${tag}`);
         // Yield to the event loop so any concurrent caller would race here
         // if no mutex was holding them off.
@@ -733,7 +780,7 @@ describe('SessionManager', () => {
           failedOnce = true;
           throw new Error('boom');
         }
-        return { text: `ok:${message}`, event: { type: 'result' } };
+        return { text: `ok:${String(message).replace(TURN_NOTE_RE, '')}`, event: { type: 'result' } };
       };
 
       await expect(mgr.sendMessage('recover-test', 'first')).rejects.toThrow('boom');
@@ -919,10 +966,26 @@ describe('SessionManager', () => {
       expect(result.images).toEqual([{ path: '/g/a.png' }]);
     });
 
+    it('returns the videos an engine reports on its result event', async () => {
+      await mgr.startSession({ name: 'vid', cwd: '/tmp', engine: 'grok' });
+      lastMock().sendImplementation = async () => ({
+        text: 'filmed',
+        event: {
+          type: 'result',
+          generated_images: [{ path: '/g/still.jpg' }],
+          generated_videos: [{ path: '/g/clip.mp4', revisedPrompt: 'a boat' }, { nope: 1 }],
+        },
+      });
+      const result = await mgr.sendMessage('vid', 'film');
+      expect(result.images).toEqual([{ path: '/g/still.jpg' }]);
+      expect(result.videos).toEqual([{ path: '/g/clip.mp4', revisedPrompt: 'a boat' }]);
+    });
+
     it('leaves the field out when there are none', async () => {
       await mgr.startSession({ name: 'noimg', cwd: '/tmp' });
       const result = await mgr.sendMessage('noimg', 'hi');
       expect(result).not.toHaveProperty('images');
+      expect(result).not.toHaveProperty('videos');
     });
   });
 
@@ -1118,7 +1181,7 @@ describe('SessionManager', () => {
       expect(delivered).toBe(0);
     });
 
-    it('MAX_INBOX_SIZE eviction drops oldest read first, then oldest unread', async () => {
+    it('the inbox shows the newest MAX_INBOX_SIZE messages, read or not', async () => {
       await mgr.startSession({ name: 's1', cwd: '/tmp' });
       await mgr.startSession({ name: 's2', cwd: '/tmp' });
       mockSessions[1].setBusy(true);
@@ -1131,17 +1194,15 @@ describe('SessionManager', () => {
       let inbox = mgr.sessionInbox('s2', false);
       expect(inbox.length).toBe(200);
 
-      // Mark some as read
+      // The inbox is a view of the session forum: changing an entry changes nothing there.
       inbox[0].read = true;
-      inbox[1].read = true;
+      expect(mgr.sessionInbox('s2')).toHaveLength(200);
 
-      // Send one more — should evict the first read message
+      // One more: the oldest drops out of the view
       await mgr.sessionSendTo('s1', 's2', 'overflow-msg');
       inbox = mgr.sessionInbox('s2', false);
       expect(inbox.length).toBe(200);
-      // The evicted one should have been the first read message (msg-0)
       expect(inbox.find((m) => m.text === 'msg-0')).toBeUndefined();
-      // msg-1 (also read) should still be there
       expect(inbox.find((m) => m.text === 'msg-1')).toBeDefined();
       // overflow should be the last
       expect(inbox[inbox.length - 1].text).toBe('overflow-msg');
@@ -1282,6 +1343,23 @@ describe('SessionManager', () => {
     it('plans in plan mode at max effort', async () => {
       await mgr.ultraplanStart('plan task', { cwd: '/tmp' });
       expect(started[0]).toMatchObject({ kind: 'agent', permissionMode: 'plan', effort: 'max' });
+    });
+
+    it('plans read-only on the engine the defaults file names, with that engine’s own model', async () => {
+      await mgr.ultraplanStart('plan task', { cwd: '/tmp' });
+      expect(started[0]).toMatchObject({ engine: 'claude', model: 'opus', sandboxMode: 'read-only' });
+      const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-sm-ultraplan-'));
+      process.env.CLAWO_CONFIG = path.join(cfgDir, 'config.json');
+      try {
+        // codex and opencode take no plan mode: the sandbox is what keeps the planner from writing.
+        fs.writeFileSync(process.env.CLAWO_CONFIG, JSON.stringify({ defaults: { engine: 'codex' } }));
+        await mgr.ultraplanStart('plan task', { cwd: '/tmp' });
+        expect(started[1]).toMatchObject({ engine: 'codex', permissionMode: 'plan', sandboxMode: 'read-only' });
+        expect(started[1].model).toBeUndefined();
+      } finally {
+        delete process.env.CLAWO_CONFIG;
+        fs.rmSync(cfgDir, { recursive: true, force: true });
+      }
     });
 
     it('ultraplanStatus returns undefined for unknown id', () => {
@@ -1700,6 +1778,11 @@ describe('SessionManager', () => {
         /gemini, which cannot take images/,
       );
       expect(lastMock().sendCalls).toHaveLength(0);
+
+      await mgr.startSession({ name: 'img-cursor', cwd: dir, engine: 'cursor' });
+      lastMock().setBusy(false);
+      await mgr.sendMessage('img-cursor', 'what is this?', { images: [png] });
+      expect(lastMock().sendCalls[0].options?.images).toEqual([png]);
     });
 
     it('uses the agy conversation UUID, not the synthetic session ID, when updating tools', async () => {
@@ -2117,7 +2200,8 @@ describe('SessionManager', () => {
 
         // No override retains the old public behaviour: a live handle is only
         // observed, and its recoverable pause is not discarded.
-        await expect(mgr.autoloopResume(runId)).resolves.toBe(handle.runner.state);
+        await expect(mgr.autoloopResume(runId)).resolves.toEqual(handle.runner.state);
+        expect(mgr.getAutoloop(runId)!.runner).toBe(handle.runner);
         expect(handle.runner.state).toMatchObject({ status: 'paused', pending_dispatch: pending });
         expect(readIfPresent(auditPath)).toBe(historicAudit);
 
@@ -2126,7 +2210,8 @@ describe('SessionManager', () => {
           pendingDispatchId: dispatchId,
         });
 
-        expect(resumed).toBe(handle.runner.state);
+        expect(resumed).toEqual(handle.runner.state);
+        expect(mgr.getAutoloop(runId)!.runner).toBe(handle.runner);
         expect(resumed).toMatchObject({
           run_id: runId,
           status: 'running',
@@ -4581,7 +4666,8 @@ describe('SessionManager', () => {
       await handle.runner.send(AutoloopMsg.sendTimeout(0, pending));
       expect(handle.runner.state).toMatchObject({ status: 'paused', pending_dispatch: pending });
       const sendsBefore = mockSessions[0].sendCalls.length;
-      await expect(mgr.autoloopResume(runId)).resolves.toBe(handle.runner.state);
+      await expect(mgr.autoloopResume(runId)).resolves.toEqual(handle.runner.state);
+      expect(mgr.getAutoloop(runId)!.runner).toBe(handle.runner);
       expect(handle.runner.state).toMatchObject({ status: 'paused', pending_dispatch: pending });
       expect(mockSessions[0].sendCalls).toHaveLength(sendsBefore);
     }, 30_000);
@@ -4760,8 +4846,9 @@ describe('SessionManager', () => {
       return workspace;
     };
 
+    /** What the Planner was sent, without what the run forum adds after it (FORUM_APPENDIX_SEPARATOR). */
     const messageText = (message: string | unknown[]): string =>
-      typeof message === 'string' ? message : JSON.stringify(message);
+      (typeof message === 'string' ? message : JSON.stringify(message)).split('\n\n---\n\n')[0];
 
     const advanceTo = async (absoluteMs: number): Promise<void> => {
       const delta = absoluteMs - Date.now();
@@ -4805,7 +4892,8 @@ describe('SessionManager', () => {
       );
 
       const resumed = await mgr.autoloopResume(runId);
-      expect(resumed).toBe(handle.runner.state);
+      expect(resumed).toEqual(handle.runner.state);
+      expect(mgr.getAutoloop(runId)!.runner).toBe(handle.runner);
       expect(resumed).toMatchObject({
         status: 'planning',
         status_reason: null,
@@ -4975,10 +5063,11 @@ describe('SessionManager', () => {
       await mgr.autoloopChat(runId, 'U1');
       expect(planner.sendCalls).toHaveLength(sendsAtPause);
 
-      const before = handle.runner.state;
+      const before = structuredClone(handle.runner.state);
       const observed = await mgr.autoloopResume(runId);
-      expect(observed).toBe(before);
-      expect(observed).toBe(handle.runner.state);
+      expect(observed).toEqual(before);
+      expect(observed).toEqual(handle.runner.state);
+      expect(mgr.getAutoloop(runId)!.runner).toBe(handle.runner);
       expect(observed).toMatchObject({ status: 'paused', pending_dispatch: pending });
       expect(planner.sendCalls).toHaveLength(sendsAtPause);
 
@@ -5025,7 +5114,7 @@ describe('SessionManager', () => {
 
       const result = await mgr.autoloopChat(runId, 'submit fixture via manager');
 
-      expect(result).toEqual({ reply: expect.any(String) });
+      expect(result).toEqual({ reply: expect.any(String), status: 'completed', msg_id: expect.any(String) });
       expect(result.reply).toContain('Planner control error');
       expect(result.reply).toContain('Submitting the small fixture task.');
       expect(result.reply).toContain('send_directive constraints must be an array of strings');

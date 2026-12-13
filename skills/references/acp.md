@@ -38,11 +38,26 @@ Implemented: `initialize`, `authenticate`, `session/new`, `session/resume`,
 
 `session/new` requires an absolute `cwd`.
 
+## MCP servers
+
+The MCP servers a client gives in `session/new` and `session/resume` become the
+session's `mcpServers` ([sessions.md](./sessions.md#mcp-servers)): a stdio server
+(`command`, `args`, `env`) and, as `initialize` declares
+`mcpCapabilities: { http: true, sse: true }`, an HTTP or SSE one (`url`,
+`headers`). The engine session gets them every time it starts: after a model or
+permission change, an idle restart or a cancel. A `session/resume` that names
+other servers than the live session runs with starts it again with them; one that
+names none keeps them. Two servers of one name and MCP over ACP (`type: "acp"`)
+are refused with `invalid params`. A server the engine cannot take fails
+`session/new` with the engine's reason: agy, grok and the legacy gemini engine take
+none, and Codex and OpenCode no SSE server. A server name is letters, digits, `_`
+and `-`, starting with a letter or `_`, as for any session.
+
 ## Configuration
 
 | Env var                       | Default             | Meaning                                                                                         |
 | ----------------------------- | ------------------- | ----------------------------------------------------------------------------------------------- |
-| `CLAWO_ACP_MODEL`             | `claude-sonnet-4-6` | Model (and therefore engine) for a new session                                                  |
+| `CLAWO_ACP_MODEL`             | `claude-sonnet-5-5` | Model (and therefore engine) for a new session                                                  |
 | `CLAWO_ACP_PERMISSION`        | `acceptEdits`       | `plan` \| `acceptEdits` \| `bypassPermissions`; an unrecognised value is ignored with a warning |
 | `OPENCLAW_SERVE_MAX_SESSIONS` | `32`                | Maximum number of engine sessions running at once                                               |
 | `OPENCLAW_SERVE_TTL_MINUTES`  | `60`                | Idle minutes before an engine session is stopped                                                |
@@ -69,12 +84,12 @@ slash command, advertised through `available_commands_update` when the session o
 
 That is the only way to reach a mode in a client that does not draw the picker.
 
-| Mode          | What a turn does                                                                                                                                                                                             |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `single`      | One engine answers. Text streams as `agent_message_chunk`; tool use becomes `tool_call`. The turn ends with a `usage_update` (context used and size, session cost) when the model's context window is known. |
-| `council`     | Several engines debate in isolated git worktrees. Each agent becomes a `tool_call` the client can collapse, each round emits a `plan`, and the synthesis arrives as text.                                    |
-| `ultraplan`   | Long-horizon planning pass. Result arrives as a `plan` update and as text.                                                                                                                                   |
-| `ultrareview` | Parallel reviewers sweep the working tree; findings arrive the same way.                                                                                                                                     |
+| Mode          | What a turn does                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `single`      | One engine answers. Text streams as `agent_message_chunk` as the engine writes it; each tool call becomes a `tool_call` when it starts, closed by a `tool_call_update` (`completed` or `failed`) when the engine reports its end with the call's id (an orchestrated session's executor calls are titled `executor: <tool>`). The turn ends with a `usage_update` (context used and size, session cost) when the model's context window is known. |
+| `council`     | Several engines debate in isolated git worktrees. Each agent becomes a `tool_call` the client can collapse, each round emits a `plan`, and the synthesis arrives as text.                                                                                                                                                                                                                                                                         |
+| `ultraplan`   | Long-horizon planning pass. Result arrives as a `plan` update and as text.                                                                                                                                                                                                                                                                                                                                                                        |
+| `ultrareview` | Parallel reviewers sweep the working tree; findings arrive the same way.                                                                                                                                                                                                                                                                                                                                                                          |
 
 A `council`, `ultraplan` or `ultrareview` turn gives up after 30 minutes; a council
 is aborted at that point.
@@ -121,8 +136,12 @@ Either command with no council parked is refused with `invalid params`.
 ### Ultraplan and ultrareview
 
 Neither emits events — they are started and then polled — so progress is reported as
-`agent_thought_chunk` heartbeats. The agent does not stop either run on a cancel:
-cancelling one abandons the poll, and the run carries on.
+`agent_thought_chunk` updates: each poll that finds new posts on the run's forum sends their
+titles, one `<author>: <title>` line each (the planner's questions, each reviewer's findings; a
+`user` or `orchestrator` author the forum does not vouch for is marked `(unverified)`),
+and a poll that finds none sends a `.` heartbeat. A run without a forum sends only the heartbeat.
+The agent does not stop either run on a cancel: cancelling one abandons the poll, and the run
+carries on.
 
 ## Cross-engine model selector
 
@@ -189,6 +208,12 @@ accepts `plan`, `acceptEdits` and `bypassPermissions`; any other value is refuse
 with `invalid params` and the session is left as it was. Changing it restarts the
 underlying session on the same engine, which continues the conversation.
 
+`plan` is read-only on every engine the agent starts. Claude Code, Antigravity,
+Grok and Cursor run it as their plan mode; on Codex and the legacy `gemini` engine,
+which take no permission mode, the session also gets `sandboxMode: 'read-only'`. The
+same holds for each council seat: under `plan` the Codex seat runs in Codex's
+read-only sandbox.
+
 ## Cancellation
 
 What `session/cancel` does depends on the mode:
@@ -198,23 +223,18 @@ What `session/cancel` does depends on the mode:
   resumes the engine's conversation from the saved resume handle. The handle
   exists only once the engine has reported it, so a cancel in the very first turn
   of a session can leave the next prompt on a fresh conversation.
-- **`council`** — the council run is aborted, and the turn ends with the
-  council's status message and stop reason `end_turn` or `refusal`, not
-  `cancelled`.
+- **`council`** — the council run is aborted, which removes its worktrees, and
+  the prompt settles as `cancelled`.
 - **`ultraplan`** / **`ultrareview`** — the poll, which checks every 3 seconds,
   stops at its next check and the prompt settles as `cancelled`; the run carries
   on.
 
 A cancel with **nothing in flight does nothing**.
 
-In council mode a cancel aborts the run, which removes its worktrees, and the prompt
-ends with `cancelled`. In ultraplan and ultrareview mode it ends the prompt with
-`cancelled` and abandons the poll.
-
-The session layer has **no mid-turn cancel** — `stopSession()` is the only lever and
-it destroys the session rather than pausing the turn. So in `single` mode the ACP
-turn returns promptly while the engine subprocess may take a moment longer to die, and any
-partial work in that turn is lost.
+In `single` mode the adapter cancels by stopping the underlying session (`stopSession()`)
+and starting it again, not with `session_interrupt`: the engine process is destroyed
+rather than the turn stopped in place. So the ACP turn returns promptly while the engine
+subprocess may take a moment longer to die, and any partial work in that turn is lost.
 
 ## Use from `dsh`
 
@@ -249,15 +269,18 @@ clawo session-start kimi -e acp --acp-agent kimi-code -d ./project
 clawo session-send kimi "Fix the failing test in tests/test_io.py"
 ```
 
-- `acpAgent` names the agent: a bundled preset id (`kimi-code`, `dsh`), or, from a
+- `acpAgent` names the agent: a bundled preset id (`kimi-code`, `qwen-code`, `qoder`, `codebuddy`, `traecli`, `minimax-code`, `dsh`), or, from a
   local caller only, an inline config (`name`, `command`, and optionally
   `commandEnv`, `args`, `env`, `contextWindow`, `pricing`).
 - One agent process per session; each send is one `session/prompt` on one ACP
   session. The client advertises no `fs` or `terminal` capability, so the agent
   reads, writes and runs commands with its own tools.
 - `session/request_permission` is answered at once from the session's permission
-  mode: `bypassPermissions`, `acceptEdits`, `auto` and `dontAsk` allow, any other
-  mode (such as `plan`) rejects.
+  mode and the tool call's kind, as Claude Code's modes allow: `bypassPermissions`
+  and `auto` allow every call; `acceptEdits` allows reads and file edits (kinds
+  `read`, `search`, `think`, `edit`, `delete`, `move`) and rejects a command, a
+  fetch or anything else (`execute`, `fetch`, `switch_mode`, `other`, or no kind);
+  `dontAsk` allows reads only; any other mode (such as `plan`) rejects.
 - A resumed session reattaches the agent's own session id with `session/resume`, or
   `session/load` when that is all the agent offers.
 

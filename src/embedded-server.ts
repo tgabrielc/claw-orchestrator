@@ -15,15 +15,33 @@ import * as crypto from 'node:crypto';
 import { SessionManager } from './session-manager.js';
 import { sanitizeCwd, validateRegex } from './validation.js';
 import { resolveSecretRefs } from './kernel/secrets.js';
-import { summarize, type RunSummary } from './kernel/store.js';
+import { runIsDetached, summarize, type RunSummary } from './kernel/store.js';
+import type { RunRecord } from './kernel/types.js';
+import {
+  asForumPost,
+  forumListing,
+  forumOfRun,
+  isForumPostId,
+  postDetail,
+  readForumPosts,
+  summarizePost,
+  tailForum,
+} from './dashboard/forum-feed.js';
 import { validateAutoloopTimeoutConfig } from './autoloop/types.js';
 import { isUnconfirmedChatNotice } from './autoloop/dispatcher.js';
+import { followForumPosts } from './autoloop/forum-bridge.js';
 import { boundedErrorReason } from './sanitize.js';
 import type { EffortLevel, EngineType } from './types.js';
+import type { ModeSpec } from './modes.js';
 import { handleChatCompletion } from './openai-compat.js';
 import { getModelList } from './models.js';
-import { groupRunOutcomes, readRunOutcomes, type RunOutcomeGrouping } from './run-ledger.js';
+import { RUN_LIMITS, groupRunOutcomes, readRunOutcomes, type RunLimit, type RunOutcomeGrouping } from './run-ledger.js';
 import { MAX_UPLOAD_BODY_BYTES } from './ultraapp/files.js';
+import { streamSend, wantsEventStream } from './turn-stream.js';
+import { A2A_MAX_BODY_BYTES, A2aServer, serveAgentCard, writeRpcError } from './a2a/server.js';
+import { A2A_ERROR, A2A_RPC_PATH, AGENT_CARD_PATH } from './a2a/protocol.js';
+import { ForumA2aManager, ForumDoorCatalog, forumDoorPath } from './messaging/a2a-door.js';
+import { standingForumId, type Messaging } from './messaging/index.js';
 
 import {
   DEFAULT_SERVER_PORT,
@@ -88,8 +106,8 @@ function autoloopErrorStatus(error: unknown): number {
 // dispatches it to `PersistentCustomSession` and spawns `bin`. A per-route
 // guard is only ever as good as the memory of whoever adds the next route.
 // `acpAgent` is the same thing for the `acp` engine: an inline config names the
-// command to run.
-const CUSTOM_ENGINE_KEY = /(custom_?engines?|acp_?agents?)$/i;
+// command to run. `a2aAgent` names a URL and the variable whose value is sent to it.
+const CUSTOM_ENGINE_KEY = /(custom_?engines?|acp_?agents?|a2a_?agents?)$/i;
 
 /**
  * The routes a GET (or HEAD) may reach: reads that change nothing. Every other
@@ -110,6 +128,8 @@ const READ_ROUTES = new Set([
   '/session/grep',
   '/session/cost',
   '/session/team-list',
+  '/swarm/status',
+  '/swarm/board',
   '/runs',
   '/runs/outcomes',
   '/agents',
@@ -124,10 +144,39 @@ const READ_ROUTES = new Set([
   '/tool',
 ]);
 const READ_ROUTE_PATTERN =
-  /^\/(?:council\/[^/]+\/(?:state|events)|workflow\/[^/]+\/(?:state|evidence|events)|autoloop\/[^/]+\/(?:state|push_log|chat_history|events|resume-requirements)|ultraapp\/(?!new$)[^/]+(?:\/(?:artifacts|events))?)$/;
+  /^\/(?:council\/[^/]+\/(?:state|events)|workflow\/[^/]+\/(?:state|evidence|events|forum)|autoloop\/[^/]+\/(?:state|push_log|chat_history|events|resume-requirements)|ultraapp\/(?!new$)[^/]+(?:\/(?:artifacts|events))?)$/;
 
 function isReadRoute(path: string): boolean {
   return READ_ROUTES.has(path) || READ_ROUTE_PATTERN.test(path);
+}
+
+/**
+ * A forum's A2A door: its JSON-RPC endpoint `/a2a/forums/<forum>`, and its card
+ * at `<endpoint>/agent-card.json` or `<endpoint>/.well-known/agent-card.json`
+ * (where a client given the endpoint's URL looks). `<forum>` is a forum id, or
+ * `agents` for the standing forum.
+ */
+const FORUM_DOOR_ROUTE = /^\/a2a\/forums\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})(\/(?:\.well-known\/)?agent-card\.json)?$/;
+
+/** The forums whose door the server opens by default: the standing forum. */
+const DEFAULT_A2A_FORUMS = ['agents'];
+
+/** A JSON-RPC endpoint of an A2A agent: `/a2a`, or a forum's door. */
+function isA2aRpcPath(path: string): boolean {
+  if (path === A2A_RPC_PATH) return true;
+  const door = FORUM_DOOR_ROUTE.exec(path);
+  return !!door && !door[2];
+}
+
+export interface EmbeddedServerOptions {
+  messaging?: {
+    /**
+     * The forums whose A2A door the server opens (`/a2a/forums/<forum>`):
+     * forum ids, `agents` for the standing forum. Default `['agents']`; `[]`
+     * opens none.
+     */
+    a2aForums?: string[];
+  };
 }
 
 /** A Host header naming this machine by a loopback name, with or without a port. */
@@ -183,19 +232,28 @@ function findCustomEngineKey(value: unknown, depth = 0, trail = ''): string | nu
  */
 function isInlineCustomEngine(value: unknown): boolean {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const cfg = value as { bin?: unknown; binEnv?: unknown; command?: unknown; commandEnv?: unknown };
+  const cfg = value as {
+    bin?: unknown;
+    binEnv?: unknown;
+    command?: unknown;
+    commandEnv?: unknown;
+    url?: unknown;
+    tokenEnv?: unknown;
+  };
   return (
     typeof cfg.bin === 'string' ||
     typeof cfg.binEnv === 'string' ||
     typeof cfg.command === 'string' ||
-    typeof cfg.commandEnv === 'string'
+    typeof cfg.commandEnv === 'string' ||
+    typeof cfg.url === 'string' ||
+    typeof cfg.tokenEnv === 'string'
   );
 }
 
 function rejectCustomEngineOverHttp(body: unknown): string | null {
   const key = findCustomEngineKey(body);
   if (!key) return null;
-  return `${key} may not be given as an inline config over HTTP: it names an executable and its arguments, so it is accepted only from a local caller (MCP tool / SessionManager API). Pass the id of a bundled engine preset instead, or use a built-in engine.`;
+  return `${key} may not be given as an inline config over HTTP: it names an executable and its arguments, or a credential to send, so it is accepted only from a local caller (MCP tool / SessionManager API). Pass the id of a bundled engine preset instead (for an A2A agent, its URL), or use a built-in engine.`;
 }
 
 /**
@@ -224,7 +282,7 @@ export const __rejectCustomEngineOverHttpForTest = rejectCustomEngineOverHttp;
  */
 const SSE_HEARTBEAT_MS = 25_000;
 
-function sseSender(res: http.ServerResponse): (event: string, data: unknown) => void {
+function sseSender(res: http.ServerResponse): (event: string, data: unknown, id?: string) => void {
   let closed = false;
   const heartbeat = setInterval(() => {
     if (closed || res.writableEnded || !res.writable) return;
@@ -239,10 +297,12 @@ function sseSender(res: http.ServerResponse): (event: string, data: unknown) => 
     closed = true;
     clearInterval(heartbeat);
   });
-  return (event: string, data: unknown): void => {
+  return (event: string, data: unknown, id?: string): void => {
     if (closed || res.writableEnded || !res.writable) return;
     try {
       res.write(`event: ${event}\n`);
+      // An id lets a reconnecting EventSource say where it was (`Last-Event-ID`).
+      if (id !== undefined && !/[\r\n]/.test(id)) res.write(`id: ${id}\n`);
       res.write(`data: ${JSON.stringify(data)}\n\n`);
     } catch {
       // Connection broke mid-write; stop sending. The route's own `close`
@@ -335,17 +395,45 @@ export class EmbeddedServer {
   private host: string;
 
   private tools: ReadonlyMap<string, HttpTool> = new Map();
+  private a2a?: A2aServer;
+  /** The open forum doors, by forum id. */
+  private doors = new Map<string, A2aServer>();
+  private readonly a2aForums: string[];
 
   /** The plugin's tools, for `GET /tool` and `POST /tool/<name>`. */
   setTools(tools: ReadonlyMap<string, HttpTool>): void {
     this.tools = tools;
   }
 
-  constructor(manager: SessionManager, port?: number, host?: string) {
+  constructor(manager: SessionManager, port?: number, host?: string, options: EmbeddedServerOptions = {}) {
     this.manager = manager;
     this.port = port || DEFAULT_SERVER_PORT;
     this.host = host || process.env.OPENCLAW_SERVER_HOST || '127.0.0.1';
     this._rateLimit = parseInt(process.env.OPENCLAW_RATE_LIMIT || '', 10) || RATE_LIMIT_MAX_REQUESTS;
+    this.a2aForums = [...(options.messaging?.a2aForums ?? DEFAULT_A2A_FORUMS)];
+  }
+
+  /**
+   * The A2A door of the forum a door route names (`agents`: the standing forum),
+   * opened on first use; undefined when the forum is not on the allowlist, or is
+   * not the forum this server's messaging carries.
+   */
+  private forumDoor(segment: string): A2aServer | undefined {
+    const messaging = (this.manager as { messaging?: Messaging }).messaging;
+    if (!messaging) return undefined;
+    const idOf = (name: string) => (name === 'agents' ? standingForumId() : name);
+    const forumId = idOf(segment);
+    if (forumId !== messaging.forumId || !this.a2aForums.some((f) => idOf(f) === forumId)) return undefined;
+    let door = this.doors.get(forumId);
+    if (!door) {
+      door = new A2aServer(new ForumA2aManager(messaging, { getVersion: () => this.manager.getVersion() }), {
+        auth: () => !!this.authToken,
+        fallbackHost: `${this.host}:${this.port}`,
+        catalog: new ForumDoorCatalog(messaging, { rpcPath: forumDoorPath(forumId) }),
+      });
+      this.doors.set(forumId, door);
+    }
+    return door;
   }
 
   private _checkRateLimit(ip: string): boolean {
@@ -631,6 +719,40 @@ export class EmbeddedServer {
       return;
     }
 
+    // The A2A agent card is how a client learns which token to send, so it is
+    // read without one; it holds no session or run data.
+    if (path === AGENT_CARD_PATH) {
+      serveAgentCard(req, res, {
+        auth: !!this.authToken,
+        version: this.manager.getVersion(),
+        fallbackHost: `${this.host}:${this.port}`,
+      });
+      return;
+    }
+
+    // A forum door's card, the same way: public without the token. The members,
+    // its skills, are in the extended card: given here to a request that carries
+    // the token as a bearer, and to GetExtendedAgentCard.
+    const doorCard = FORUM_DOOR_ROUTE.exec(path);
+    if (doorCard?.[2]) {
+      const door = this.forumDoor(doorCard[1]);
+      if (!door) {
+        req.resume();
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: `No A2A door for forum ${doorCard[1]}` }));
+        return;
+      }
+      const token = this.controlToken();
+      serveAgentCard(req, res, {
+        auth: !!this.authToken,
+        extended: !!token && sameSecret(req.headers.authorization, `Bearer ${token}`),
+        version: this.manager.getVersion(),
+        fallbackHost: `${this.host}:${this.port}`,
+        catalog: door.catalog,
+      });
+      return;
+    }
+
     // Auth: accept Bearer header, `clawo_auth` cookie, or `?token=` query.
     // We re-read ~/.openclaw/server-token PER REQUEST (64-byte read, kernel
     // page cache, microseconds). Necessary because another clawo instance
@@ -715,9 +837,15 @@ export class EmbeddedServer {
         res.end(JSON.stringify({ ok: false, error: 'Content-Type must be application/json' }));
         return;
       }
-      // An ultraapp upload carries the file itself, base64 inside JSON, so that
-      // one route is sized to the upload limit; every other body stays small.
-      const bodyLimit = /^\/ultraapp\/[^/]+\/files$/.test(path) ? MAX_UPLOAD_BODY_BYTES : MAX_BODY_SIZE;
+      // An ultraapp upload carries the file itself, base64 inside JSON, and an A2A
+      // message may carry an image the same way, so those routes are sized to
+      // their limits; every other body stays small.
+      const bodyLimit =
+        path === A2A_RPC_PATH
+          ? A2A_MAX_BODY_BYTES
+          : /^\/ultraapp\/[^/]+\/files$/.test(path)
+            ? MAX_UPLOAD_BODY_BYTES
+            : MAX_BODY_SIZE;
       let body = '';
       let aborted = false;
       req.on('data', (chunk) => {
@@ -725,6 +853,12 @@ export class EmbeddedServer {
         body += chunk;
         if (body.length > bodyLimit) {
           aborted = true;
+          body = '';
+          if (isA2aRpcPath(path)) {
+            // An A2A client reads a JSON-RPC error; the rest of the body is read and dropped so it can.
+            writeRpcError(res, null, A2A_ERROR.InvalidRequest, `the request is over ${bodyLimit} bytes`);
+            return;
+          }
           res.writeHead(413, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'Payload too large' }));
           req.destroy();
@@ -736,6 +870,10 @@ export class EmbeddedServer {
         try {
           parsed = JSON.parse(body || '{}');
         } catch {
+          if (isA2aRpcPath(path)) {
+            writeRpcError(res, null, A2A_ERROR.ParseError, 'Invalid JSON');
+            return;
+          }
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'Invalid JSON' }));
           return;
@@ -759,11 +897,16 @@ export class EmbeddedServer {
         res.writeHead(status, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(data));
       };
+      // A field of a read route: a GET has no body, so its query string carries the
+      // fields; on a POST the body's value wins over the query string's.
+      const pick = (key: string): string | undefined =>
+        (body[key] as string | undefined) ?? query.get(key) ?? undefined;
 
       // Every body, before any route sees it. See rejectCustomEngineOverHttp.
       const customEngineRejection = rejectCustomEngineOverHttp(body);
       if (customEngineRejection) {
-        json(400, { ok: false, error: customEngineRejection });
+        if (isA2aRpcPath(path)) writeRpcError(res, body, A2A_ERROR.InvalidParams, customEngineRejection);
+        else json(400, { ok: false, error: customEngineRejection });
         return;
       }
 
@@ -777,13 +920,36 @@ export class EmbeddedServer {
       }
 
       if (path === '/session/send') {
-        const result = await this.manager.sendMessage(body.name as string, body.message as string, {
+        const sendOptions = {
           effort: body.effort as EffortLevel | undefined,
           plan: body.plan as boolean | undefined,
           images: body.images as string[] | undefined,
+          model: body.model as string | undefined,
           timeout: body.timeout as number | undefined,
-        });
-        json(200, { ok: true, ...result });
+          ...(body.mode !== undefined ? { mode: body.mode as ModeSpec } : {}),
+          ...(body.command !== undefined ? { command: body.command as string } : {}),
+          ...(body.awaitBackground !== undefined ? { awaitBackground: body.awaitBackground as boolean } : {}),
+        };
+        // Streamed: Server-Sent Events as the turn runs, ending with the `result` the
+        // plain form answers with (or `error`). A client that disconnects does not stop
+        // the turn: it runs to its end and lands in the session as any turn does.
+        if (wantsEventStream(body, headers.accept)) {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+          });
+          res.flushHeaders();
+          const send = sseSender(res);
+          await streamSend(send, (callbacks) =>
+            this.manager.sendMessage(body.name as string, body.message as string, { ...sendOptions, ...callbacks }),
+          );
+          if (!res.writableEnded && !res.destroyed) res.end();
+          return;
+        }
+        const result = await this.manager.sendMessage(body.name as string, body.message as string, sendOptions);
+        json(200, { ok: !result.error, ...result });
         return;
       }
 
@@ -799,17 +965,33 @@ export class EmbeddedServer {
       }
 
       if (path === '/session/status') {
-        const status = this.manager.getStatus(body.name as string);
+        const status = await this.manager.getStatusDetailed(pick('name') as string);
         json(200, { ok: true, ...status });
         return;
       }
 
+      // A coordinator's swarm (src/swarm-runtime.ts): its status, and its board's posts after `since`.
+      if (path === '/swarm/status') {
+        const name = pick('name') as string;
+        const swarm = this.manager.swarmStatus(name);
+        if (!swarm) json(404, { ok: false, error: `'${name}' leads no swarm` });
+        else json(200, { ok: true, swarm });
+        return;
+      }
+
+      if (path === '/swarm/board') {
+        json(200, { ok: true, posts: this.manager.swarmBoard(pick('name') as string, pick('since')) });
+        return;
+      }
+
       if (path === '/session/grep') {
-        validateRegex(body.pattern as string);
+        const pattern = pick('pattern') as string;
+        validateRegex(pattern);
+        const limit = pick('limit');
         const matches = await this.manager.grepSession(
-          body.name as string,
-          body.pattern as string,
-          body.limit as number | undefined,
+          pick('name') as string,
+          pattern,
+          limit === undefined ? undefined : Number(limit),
         );
         json(200, { ok: true, count: matches.length, matches });
         return;
@@ -822,30 +1004,33 @@ export class EmbeddedServer {
       }
 
       if (path === '/session/compact') {
-        await this.manager.compactSession(body.name as string, body.summary as string | undefined);
-        json(200, { ok: true });
+        const outcome = await this.manager.compactSession(body.name as string, body.summary as string | undefined);
+        json(200, { ...outcome });
         return;
       }
 
       if (path === '/session/cost') {
-        const cost = this.manager.getCost(body.name as string);
+        const cost = this.manager.getCost(pick('name') as string);
         json(200, { ok: true, ...cost });
         return;
       }
 
       // Durable run ledger. Unlike /session/cost this outlives the process and
-      // covers sessions this server never owned. GET (query string) and POST
-      // (JSON body) both work; the body wins when both supply a field.
+      // covers sessions this server never owned.
       if (path === '/runs') {
-        const pick = (key: string): string | undefined =>
-          (body[key] as string | undefined) ?? query.get(key) ?? undefined;
         const limitRaw = pick('limit');
+        const limited = pick('limited');
+        if (limited !== undefined && !(RUN_LIMITS as readonly string[]).includes(limited)) {
+          json(400, { ok: false, error: `\`limited\` is one of ${RUN_LIMITS.join(', ')}` });
+          return;
+        }
         const { rows, summary } = this.manager.getRunLedger({
           since: pick('since'),
           session: pick('session'),
           engine: pick('engine'),
           parent: pick('parent'),
           verified: pick('verified') === undefined ? undefined : pick('verified') === 'true',
+          ...(limited !== undefined ? { limited: limited as RunLimit } : {}),
           limit: limitRaw ? Number(limitRaw) : undefined,
         });
         json(200, { ok: true, rows, summary });
@@ -856,8 +1041,6 @@ export class EmbeddedServer {
       // `by` groups them (model / engine / workflow), for comparing success and
       // cost across runs.
       if (path === '/runs/outcomes') {
-        const pick = (key: string): string | undefined =>
-          (body[key] as string | undefined) ?? query.get(key) ?? undefined;
         const by = pick('by');
         if (by !== undefined && !['model', 'engine', 'workflow'].includes(by)) {
           json(400, { ok: false, error: '`by` is one of model, engine, workflow' });
@@ -887,15 +1070,15 @@ export class EmbeddedServer {
       }
 
       if (path === '/session/effort') {
-        this.manager.setEffort(body.name as string, body.level as EffortLevel);
-        json(200, { ok: true });
+        const r = await this.manager.switchEffort(body.name as string, body.level as EffortLevel);
+        json(200, { ok: true, ...r });
         return;
       }
 
       // ─── Agent Teams ─────────────────────────────────────────────
 
       if (path === '/session/team-list') {
-        const response = await this.manager.teamList(body.name as string);
+        const response = await this.manager.teamList(pick('name') as string);
         json(200, { ok: true, response });
         return;
       }
@@ -958,6 +1141,29 @@ export class EmbeddedServer {
           body as Record<string, string>,
         );
         json(200, { ok: true, path: p });
+        return;
+      }
+
+      // ─── A2A (Agent2Agent) ───────────────────────────────────────
+
+      if (path === A2A_RPC_PATH) {
+        this.a2a ??= new A2aServer(this.manager, {
+          auth: () => !!this.authToken,
+          fallbackHost: `${this.host}:${this.port}`,
+        });
+        await this.a2a.handle(body, headers, query, res);
+        return;
+      }
+
+      // A forum's door: its members as the skills of one A2A agent (src/messaging/a2a-door.ts).
+      const doorRpc = FORUM_DOOR_ROUTE.exec(path);
+      if (doorRpc && !doorRpc[2]) {
+        const door = this.forumDoor(doorRpc[1]);
+        if (!door) {
+          json(404, { ok: false, error: `No A2A door for forum ${doorRpc[1]}` });
+          return;
+        }
+        await door.handle(body, headers, query, res);
         return;
       }
 
@@ -1202,6 +1408,81 @@ export class EmbeddedServer {
         return;
       }
 
+      // ─── Workflow run forum — read, and post as the user (dashboard Forum pane) ─
+      //
+      // `/forum` reads (GET or POST): the newest posts with who each speaks for,
+      // or one post in full with `post` / `postId`. It is the orchestrator's view
+      // and records no read. `/forum/post` answers only POST: it posts as the user
+      // through `workflow_forum post`, so the post is vouched for and reaches the
+      // run's members by the same rules as any other.
+      const forumMatch = path.match(/^\/workflow\/([^/]+)\/forum(\/post)?$/);
+      if (forumMatch) {
+        const [, runId, posting] = forumMatch;
+        let record: RunRecord;
+        try {
+          record = this.manager.workflowStatus(runId);
+        } catch (err) {
+          json(404, { ok: false, error: (err as Error).message });
+          return;
+        }
+        const forum = forumOfRun(record);
+        if (!forum) {
+          json(404, { ok: false, error: `Workflow run '${runId}' has no forum` });
+          return;
+        }
+        if (posting) {
+          const title = typeof body.title === 'string' ? body.title.trim() : '';
+          if (!title) {
+            json(400, { ok: false, error: 'A post needs a `title`' });
+            return;
+          }
+          if (body.body !== undefined && typeof body.body !== 'string') {
+            json(400, { ok: false, error: '`body` must be a string' });
+            return;
+          }
+          const re = (Array.isArray(body.re) ? body.re : body.re === undefined ? [] : [body.re]).filter(isForumPostId);
+          // Not a literal at the call: `re` rides along for a workflow_forum that takes it.
+          const args = {
+            runId,
+            action: 'post' as const,
+            as: 'user',
+            title,
+            ...(typeof body.body === 'string' && body.body.trim() ? { body: body.body } : {}),
+            ...(re.length ? { re } : {}),
+          };
+          let result: unknown;
+          try {
+            result = await this.manager.workflowForum(args);
+          } catch (err) {
+            const message = (err as Error).message;
+            json(/\bnot found\b/.test(message) ? 404 : 400, { ok: false, error: message });
+            return;
+          }
+          const out = (result ?? {}) as { post?: unknown; notes?: unknown };
+          const post = asForumPost(out.post) ?? asForumPost(result);
+          const notes = Array.isArray(out.notes) ? out.notes.filter((n): n is string => typeof n === 'string') : [];
+          json(200, {
+            ok: true,
+            ...(post ? { post: summarizePost(forum.id, post) } : {}),
+            ...(notes.length ? { notes } : {}),
+          });
+          return;
+        }
+        const postId = (typeof body.postId === 'string' ? body.postId : undefined) ?? query.get('post') ?? undefined;
+        if (postId !== undefined) {
+          const post = readForumPosts(forum.id).find((p) => p.id === postId);
+          if (!post) {
+            json(404, { ok: false, error: `No post ${postId} on the forum of run '${runId}'` });
+            return;
+          }
+          json(200, { ok: true, post: postDetail(forum.id, post) });
+          return;
+        }
+        const limit = Number((body.limit as string | number | undefined) ?? query.get('limit') ?? undefined);
+        json(200, { ok: true, forum: forumListing(forum, Number.isFinite(limit) ? limit : undefined) });
+        return;
+      }
+
       const wfMatch = path.match(/^\/workflow\/([^/]+)\/(state|cancel|resume|steer|approve|evidence|events)$/);
       if (wfMatch) {
         const [, runId, verb] = wfMatch;
@@ -1214,9 +1495,11 @@ export class EmbeddedServer {
           const send = sseSender(res);
           // Read the named run itself: a listing is capped and newest first, so
           // an older run would open with no snapshot.
+          let record: RunRecord | undefined;
           let snapshot: RunSummary | undefined;
           try {
-            snapshot = summarize(this.manager.workflowStatus(runId));
+            record = this.manager.workflowStatus(runId);
+            snapshot = summarize(record);
           } catch {
             // Unknown or unreadable run — the stream opens without a snapshot.
           }
@@ -1224,8 +1507,24 @@ export class EmbeddedServer {
           const unsubscribe = this.manager.onWorkflowEvent((e) => {
             if (e.runId === runId) send('workflow-event', e.event);
           });
+          // The run forum's posts as they are written, each a `forum_post` whose
+          // SSE id is the post id. A reconnecting client resumes after the last
+          // post it got (`Last-Event-ID`); `forumSince` starts after a post on the
+          // first connection; without either, only posts written from now on.
+          const forum = record ? forumOfRun(record) : undefined;
+          const lastEventId = headers['last-event-id'];
+          const since =
+            (typeof lastEventId === 'string' && isForumPostId(lastEventId) ? lastEventId : undefined) ??
+            query.get('forumSince') ??
+            undefined;
+          const stopForum = forum
+            ? tailForum(forum.id, (post) => send('forum_post', post, isForumPostId(post.id) ? post.id : undefined), {
+                since,
+              })
+            : () => {};
           res.on('close', () => {
             unsubscribe();
+            stopForum();
             try {
               res.end();
             } catch {
@@ -1237,9 +1536,11 @@ export class EmbeddedServer {
 
         try {
           switch (verb) {
-            case 'state':
-              json(200, { ok: true, run: this.manager.workflowStatus(runId) });
+            case 'state': {
+              const run = this.manager.workflowStatus(runId);
+              json(200, { ok: true, run, detached: runIsDetached(run) });
               return;
+            }
             case 'cancel':
               json(200, { ok: true, ...this.manager.workflowCancel(runId) });
               return;
@@ -1268,7 +1569,13 @@ export class EmbeddedServer {
                 json(400, { ok: false, error: 'approve requires `approved`: true or false' });
                 return;
               }
-              json(200, { ok: true, ...(await this.manager.workflowApprove(runId, body.approved)) });
+              // `comment`: posted with the answer on the run's forum, and handed to the next agent.
+              json(200, {
+                ok: true,
+                ...(await (typeof body.comment === 'string'
+                  ? this.manager.workflowApprove(runId, body.approved, body.comment)
+                  : this.manager.workflowApprove(runId, body.approved))),
+              });
               return;
             case 'evidence': {
               const bundle = this.manager.workflowEvidence(
@@ -1353,6 +1660,7 @@ export class EmbeddedServer {
           activity_lease_ms?: unknown;
           autoloop_hard_timeout_ms?: unknown;
           contract?: unknown;
+          forum?: unknown;
         };
         const workspace = input.workspace;
         if (typeof workspace !== 'string' || !workspace.trim()) {
@@ -1389,6 +1697,9 @@ export class EmbeddedServer {
             reviewerModel: input.reviewer_model,
             reviewerEffort: input.reviewer_effort,
             ...(input.contract !== undefined ? { contract: input.contract } : {}),
+            ...(input.forum !== undefined
+              ? { forum: input.forum as NonNullable<Parameters<SessionManager['autoloopStart']>[0]['forum']> }
+              : {}),
             ...timeoutConfig,
           });
           json(200, {
@@ -1543,10 +1854,22 @@ export class EmbeddedServer {
         const onCoderReply = (text: unknown): void => send('coder_reply', { text });
         const onReviewerReply = (text: unknown): void => send('reviewer_reply', { text });
         const onCompact = (e: unknown): void => send('compact', e);
+        // Posts on the run's forum from now on, the agents' own included.
+        const forumId = ctx.dispatcher.config.forum?.id;
+        let stopForum: (() => void) | undefined;
+        if (forumId) {
+          try {
+            stopForum = followForumPosts(forumId, (p) => send('forum_post', p));
+          } catch {
+            // No forum to follow: the stream carries the loop's own events only.
+          }
+        }
         const cleanup = (): void => {
           // sseSender stops writing on its own `close` listener; this just
           // detaches the emitters so a long-lived run stops feeding a dead
           // response.
+          stopForum?.();
+          stopForum = undefined;
           ctx.runner.off('message', onMessage);
           ctx.runner.off('state', onState);
           ctx.runner.off('push', onPush);

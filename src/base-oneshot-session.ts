@@ -143,6 +143,10 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
   get pid(): number | undefined {
     return this.currentProc?.pid ?? undefined;
   }
+  /** The engine executable this session runs. */
+  get engineBinary(): string {
+    return this.engineBin;
+  }
   get isReady(): boolean {
     return this._isReady;
   }
@@ -193,7 +197,7 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
    * grow the thread. A user turn binds less firmly than a system prompt; it is
    * the strongest channel these CLIs offer.
    */
-  private _withAppendedInstructions(message: string): string {
+  protected _withAppendedInstructions(message: string): string {
     const instructions = this.options.appendSystemPrompt?.trim();
     if (!instructions || this.engineCfg.appendsSystemPromptNatively || this._continuesConversation()) return message;
     return `${instructions}\n\n---\n\n${message}`;
@@ -276,6 +280,12 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
       this._lastTurnTokensIn = tokens;
       this._turnTokensExplicit = true;
     }
+  }
+
+  /** Forget the last turn's prompt size: a new conversation has had no turn yet. */
+  protected _resetContextReading(): void {
+    this._lastTurnTokensIn = 0;
+    this._turnTokensExplicit = false;
   }
 
   /**
@@ -365,7 +375,8 @@ export abstract class BaseOneShotSession extends EventEmitter implements ISessio
         `[${this.engineCfg.enginePrefix}] ${message} — context will keep growing until the CLI refuses the request`,
       );
     }
-    const event: StreamEvent = { type: 'result', result: message };
+    // `compacted: false` tells SessionManager nothing was compacted (ISession.compact).
+    const event: StreamEvent = { type: 'result', result: message, compacted: false };
     return { text: message, event };
   }
 

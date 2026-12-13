@@ -46,11 +46,17 @@
  */
 
 import { appendRunOutcome, readRunLedger, spendFromTurns } from '../run-ledger.js';
+import { knownVersionOfEngine } from '../provenance.js';
 import { EventEmitter } from 'node:events';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { defaultEngine } from '../clawo-config.js';
+import { configPath, defaultEngine, sessionDefaults } from '../clawo-config.js';
+import { normalizeFallbackEngines, normalizeFallbackTarget } from '../failover.js';
+import { normalizeSwarm } from '../swarm.js';
+import { isScalar } from './conditions.js';
+import { agentSpecProblems } from './agent-spec.js';
+import { normalizePermissionLimits, type PermissionLimits } from './limits.js';
 import { sanitizeCwd } from '../validation.js';
 import type { EngineType } from '../types.js';
 import { createConsoleLogger, type Logger } from '../logger.js';
@@ -61,7 +67,25 @@ import {
   normalizeContract,
   type AcceptanceContract,
 } from '../verify/contract.js';
-import { forumTeam, isForumName, normalizeForumConfig, type ForumBinding } from './forum.js';
+import {
+  discardForum,
+  forumRuntimeAppend,
+  forumRuntimePost,
+  forumTeam,
+  isForumName,
+  isReservedForumName,
+  memberNameFor,
+  normalizeForumConfig,
+  pruneForumSpools,
+  retireForumSpool,
+  runForum,
+  type ForumBinding,
+  type ForumConfig,
+  type ForumPost,
+  type ForumRuntimePostInput,
+} from './forum.js';
+import { nodeOutputPath, postHandover } from './handover.js';
+import { gateAsk } from './nodes/human-gate.js';
 import { captureBaseline, treeFingerprint } from '../verify/baseline.js';
 import {
   createRunWorktree,
@@ -94,6 +118,7 @@ import {
   nodeArtifactPath,
   readEvents,
   runDir,
+  runIsDetached,
   summarize,
   type CommitBatch,
   type CommitOutcome,
@@ -112,12 +137,87 @@ import {
   type RunRecord,
   type RunResume,
   type ContractDrift,
+  type RouterCondition,
+  type SubflowNode,
   type WorkflowSpec,
   GOAL_ENGINES,
+  MAP_MAX_ITEMS,
+  type FanoutAgentSpec,
   type GoalEngine,
+  type GoalNode,
+  type MapNode,
 } from './types.js';
+import { DEFAULT_AGENT_TIMEOUT_MS as FANOUT_AGENT_TIMEOUT_MS } from '../fanout.js';
+import { memberRunProblem, memberTurnTimeoutMs, type MemberRun } from '../member-run.js';
+import { SESSION_READY_TIMEOUT_MS } from '../constants.js';
 
 export const DEFAULT_NODE_TIMEOUT_MS = 30 * 60_000;
+
+// A fan-out node's timeout is a backstop for the whole mode, not a second
+// per-agent limit. Agents past the free session slots wait for one, and agents
+// that can write and share a workspace take turns in it, so these bounds assume
+// the worst case — one agent at a time — and each agent is still held to its
+// own timeout. The kernel gives a fan-out node without `timeoutMs` this bound;
+// the built-in workflows set it.
+
+/** Worst case for a fan-out node of turn agents: each agent in turn, including its start, then synthesis. */
+export function fanoutNodeBudget(
+  agents: number,
+  synthesize: boolean | undefined,
+  agentTimeoutMs = FANOUT_AGENT_TIMEOUT_MS,
+): number {
+  return (agentTimeoutMs + SESSION_READY_TIMEOUT_MS) * (Math.max(1, agents) + (synthesize ? 1 : 0));
+}
+
+/**
+ * The same for a fan-out whose agents may run goals: the turn agents' worst
+ * case, then each goal in turn — its `timeoutMs`, or the kernel's node timeout
+ * when it sets none — since a goal holds a workspace it shares with other
+ * writing agents for as long as it is active.
+ */
+export function fanoutAgentsBudget(
+  agents: FanoutAgentSpec[],
+  synthesize: boolean | undefined,
+  agentTimeoutMs = FANOUT_AGENT_TIMEOUT_MS,
+): number {
+  const turns = agents.filter((a) => !a.objective?.trim());
+  const goals = agents.filter((a) => !!a.objective?.trim());
+  // An agent that runs as a mode or through a command is held to at least that run's time (`Fanout`).
+  const turnBudget =
+    turns.length > 0
+      ? fanoutNodeBudget(turns.length, synthesize, agentTimeoutMs) +
+        turns.reduce((sum, a) => sum + memberTurnTimeoutMs(a, agentTimeoutMs) - agentTimeoutMs, 0)
+      : 0;
+  const goalBudget = goals.reduce(
+    (sum, a) => sum + (a.timeoutMs || DEFAULT_NODE_TIMEOUT_MS) + SESSION_READY_TIMEOUT_MS,
+    0,
+  );
+  return turnBudget + goalBudget || fanoutNodeBudget(agents.length, synthesize, agentTimeoutMs);
+}
+
+/**
+ * Worst case for a map node: every item it may run, one after another, each
+ * with its start. How many items there are is known only when it runs, so this
+ * counts `maxItems`.
+ */
+export function mapNodeBudget(spec: Pick<MapNode, 'maxItems' | 'agent'>): number {
+  const items = Math.min(MAP_MAX_ITEMS, Math.max(1, spec.maxItems ?? MAP_MAX_ITEMS));
+  const perItem = mapItemTimeoutMs(spec.agent);
+  return (perItem + SESSION_READY_TIMEOUT_MS) * items;
+}
+
+/** One map item's turn: the agent's `timeoutMs`, else a fan-out agent's, or longer for a mode or command that runs longer. */
+export function mapItemTimeoutMs(agent: MapNode['agent'] | undefined): number {
+  return agent?.timeoutMs ?? memberTurnTimeoutMs(agent ?? {}, FANOUT_AGENT_TIMEOUT_MS);
+}
+
+/**
+ * How long a swarm node may run without a `timeoutMs` of its own: the kernel's
+ * 30-minute node default is shorter than a swarm's work, and an unattended
+ * swarm ends `stalled` on its own once nobody has anything to do.
+ */
+export const SWARM_NODE_TIMEOUT_MS = 2 * 60 * 60_000;
+
 /** setTimeout fires at once for a delay past a signed 32-bit millisecond count. */
 const MAX_TIMER_MS = 2_147_483_647;
 export const DEFAULT_MAX_NODE_VISITS = 50;
@@ -163,12 +263,20 @@ export interface NodeResult {
   childRunId?: string;
   /** Mode-specific payload to checkpoint on the node record. */
   data?: unknown;
+  /** The node's validated structured output (`NodeRecord.structured`); absent clears the last visit's. */
+  structured?: unknown;
 }
 
 export interface NodeContext {
   runId: string;
   record: RunRecord;
   cwd: string;
+  /**
+   * The session that started the run (`RunRecord.parentSession`), when one did.
+   * A node hands it to the runs it starts, so they are counted in that
+   * session's tree too.
+   */
+  parentSession?: string;
   /**
    * 1-based attempt number for this visit. Nodes that name external resources
    * must include it: a timed-out attempt is abandoned, not killed, so it is
@@ -185,6 +293,13 @@ export interface NodeContext {
    */
   timeoutMs?: number;
   /**
+   * When this attempt's `timeoutMs` runs out (epoch ms): the attempt's start
+   * plus its timeout. A node hands it to its agent's turn (`SendOptions.deadlineAt`),
+   * so the turn is told the time it really has, the session's start and its wait
+   * for the workspace taken off.
+   */
+  deadlineAt?: number;
+  /**
    * What is left of the run's `maxBudgetUsd` when this attempt starts; undefined
    * without a cap. A node gives its sessions no more than this.
    */
@@ -194,6 +309,26 @@ export interface NodeContext {
   signal: { aborted: boolean };
   /** Text injected by `steer()` since this node last ran. Consumed by the node. */
   takeSteer(): string[];
+  /** The same steers with the forum post each was written as, when there is one. Consumed by the node. */
+  takeSteerEntries(): SteerEntry[];
+  /**
+   * Put steers this node took but could not hand over back at the head of the
+   * queue, and no longer count them as consumed by it. A node hands steers over
+   * in the order it took them, so the ones it gives back are the last it took.
+   */
+  untakeSteer(texts: string[]): void;
+  /**
+   * The run's forum (`runForum`): its own, or the one it is bound to; `exposed`
+   * when its agents are on it. `self` is the name this node's agent is on it as
+   * (agent and goal nodes, or a run bound under one agent name).
+   */
+  forum: { id: string; config: ForumConfig; exposed: boolean; self?: string };
+  /**
+   * A runtime post on the run's forum (`forumRuntimePost`). Undefined, and
+   * nothing written, once this owner has stopped writing (finished or
+   * superseded), or when the post could not be written (logged).
+   */
+  forumPost(input: ForumRuntimePostInput): Promise<ForumPost | undefined>;
   emit(event: KernelEvent): void;
   /** The workflow-level contract, for a `contract: 'run'` verifier node. */
   runContract?: AcceptanceContract;
@@ -342,16 +477,24 @@ class RunTxn {
   }
 }
 
+/** A steer waiting in a run's queue: its text, and the forum post it was also written as. */
+export interface SteerEntry {
+  text: string;
+  postId?: string;
+}
+
 interface RunHandle {
   /** The guard, the record, and the only way to change either. */
   txn: RunTxn;
   signal: { aborted: boolean };
-  steer: string[];
+  steer: SteerEntry[];
   /**
    * Steers the node in flight has taken. Recorded as consumed only when that
    * node finishes, so a crash mid-node leaves them to be delivered to the retry.
    */
   steerTaken?: number;
+  /** The steers behind `steerTaken`, in the order taken, for `untakeSteer`. */
+  steerTakenEntries?: SteerEntry[];
   tag?: string;
   /** Independent of any checkpoint, so a long node cannot look abandoned. */
   heartbeat?: ReturnType<typeof setInterval>;
@@ -362,8 +505,8 @@ interface RunHandle {
   inflight: Set<Promise<unknown>>;
   /** Never written anywhere; dies with the process, as intended. */
   secrets: Record<string, unknown>;
-  /** Resolves when a parked human_gate is answered. */
-  gate?: { resolve: (approved: boolean) => void };
+  /** Resolves when a parked human_gate is answered, with what the user said with the answer. */
+  gate?: { resolve: (approved: boolean, comment?: string) => void };
   done: Promise<RunRecord>;
   /** Live engine objects published by running nodes, keyed by node id. */
   handles: Map<string, unknown>;
@@ -407,9 +550,47 @@ export interface StartOptions {
   baseTests?: TestSnapshot;
   /** Put this run's agent on another run's forum (a fan-out goal agent's child run). */
   forum?: ForumBinding;
+  /**
+   * The session that starts this run (a delegate call, a mode run): recorded on
+   * the run (`RunRecord.parentSession`) and handed to every node.
+   */
+  parentSession?: string;
+  /**
+   * What that session may do (`RunRecord.permissionLimits`): the run's agents are
+   * held to it, and the runs it starts carry it.
+   */
+  permissionLimits?: PermissionLimits;
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * A binding to another run's forum: a valid run, and an agent name on it, or a
+ * prefix for a run whose several agents each take their own name (a subflow).
+ */
+function validBinding(b: ForumBinding): boolean {
+  if (!isValidRunId(b.runId)) return false;
+  if (b.prefix !== undefined && !/^[A-Za-z0-9][\w.-]{0,62}\.$/.test(b.prefix)) return false;
+  if (b.agent) return isForumName(b.agent) && !isReservedForumName(b.agent);
+  return b.prefix !== undefined;
+}
+
+/** How much of a steer's first line its forum title carries. */
+const STEER_TITLE_CHARS = 110;
+
+/** A steer's title on the forum: `FIX:` and its first line, cut to fit. */
+export function steerTitle(text: string): string {
+  const line =
+    text
+      .split('\n')
+      .map((l) => l.replace(/\s+/g, ' ').trim())
+      .find((l) => l) ?? '';
+  const cut = line.length > STEER_TITLE_CHARS ? `${line.slice(0, STEER_TITLE_CHARS - 1)}…` : line;
+  return `FIX: ${cut}`.trimEnd();
+}
+
+/** Spools of finished and vanished runs are removed once per process, when the first kernel starts. */
+let forumSpoolsPruned = false;
 
 /**
  * Put every contract a spec carries through `normalizeContract`: the run-level
@@ -461,6 +642,19 @@ function specContractHashes(spec: WorkflowSpec): RunRecord['contractHashes'] {
   const run = spec.contract ? contractFingerprint(spec.contract) : undefined;
   if (!run && Object.keys(nodes).length === 0) return undefined;
   return { ...(run ? { run } : {}), ...(Object.keys(nodes).length ? { nodes } : {}) };
+}
+
+/**
+ * The contracts of an agent-written spec that are the agent's own: the
+ * run-level one unless the caller supplied it (`StartOptions.contract`), and
+ * every verifier's inline one. Undefined for a caller's spec, or one with none.
+ */
+function selfAssessedContracts(spec: WorkflowSpec, callerContract: boolean): RunRecord['selfAssessed'] {
+  if (spec.authoredBy !== 'agent') return undefined;
+  const nodes = spec.nodes.filter((n) => n.kind === 'verifier' && n.contract && n.contract !== 'run').map((n) => n.id);
+  const run = !!spec.contract && !callerContract;
+  if (!run && nodes.length === 0) return undefined;
+  return { ...(run ? { run: true } : {}), ...(nodes.length ? { nodes } : {}) };
 }
 
 /**
@@ -516,16 +710,23 @@ function checkSpecDirs(spec: WorkflowSpec, startCwd: string | undefined): void {
   check(startCwd, process.cwd(), `Workflow '${spec.name}'`);
   check(spec.cwd, process.cwd(), `Workflow '${spec.name}'`);
   for (const node of spec.nodes) {
-    const own = node as { cwd?: unknown; projectDir?: unknown; agents?: Array<{ name?: string; cwd?: unknown }> };
+    const own = node as {
+      cwd?: unknown;
+      projectDir?: unknown;
+      agents?: Array<{ name?: string; cwd?: unknown }>;
+      agent?: { cwd?: unknown };
+    };
     check(own.cwd, base, `Node '${node.id}'`);
     check(own.projectDir, base, `Node '${node.id}'`);
     const nodeDir = typeof own.cwd === 'string' && own.cwd ? path.resolve(base, own.cwd) : base;
     for (const a of own.agents ?? []) check(a.cwd, nodeDir, `Node '${node.id}': agent '${a.name ?? '?'}'`);
+    // A map node's agent works where its own `cwd` says, relative to the node's.
+    if (node.kind === 'map') check(own.agent?.cwd, nodeDir, `Node '${node.id}': its agent`);
   }
 }
 
-/** Why a goal cannot run on `engine` (with `acpAgent`), if it cannot. */
-function goalEngineProblem(engine: unknown, acpAgent: unknown): string | undefined {
+/** Why a goal cannot run on `engine` (with `acpAgent` / `a2aAgent`), if it cannot. */
+function goalEngineProblem(engine: unknown, acpAgent: unknown, a2aAgent: unknown): string | undefined {
   if (!GOAL_ENGINES.includes(engine as GoalEngine)) {
     return `a goal runs on engine ${GOAL_ENGINES.filter((e) => e !== 'codex-app')
       .map((e) => `'${e}'`)
@@ -534,7 +735,109 @@ function goalEngineProblem(engine: unknown, acpAgent: unknown): string | undefin
   if (engine === 'acp' && (typeof acpAgent !== 'string' || !acpAgent.trim())) {
     return "a goal on engine 'acp' names its agent preset (acpAgent)";
   }
+  if (engine === 'a2a' && (typeof a2aAgent !== 'string' || !a2aAgent.trim())) {
+    return "a goal on engine 'a2a' names its agent, a preset id or its URL (a2aAgent)";
+  }
   return undefined;
+}
+
+/**
+ * What is wrong with a goal's `fallbackEngines`: an entry that is not a goal
+ * engine, or one that cannot hold `disallowedTools` the goal asks for.
+ */
+function goalFallbackProblem(fallbacks: unknown, disallowedTools: unknown): string | undefined {
+  if (fallbacks === undefined) return undefined;
+  if (!Array.isArray(fallbacks) || fallbacks.some((e) => typeof e !== 'string')) {
+    return 'fallbackEngines must be a list of engines, e.g. ["codex", "agy"]';
+  }
+  let targets;
+  try {
+    targets = normalizeFallbackEngines(fallbacks);
+  } catch (err) {
+    return `fallbackEngines: ${(err as Error).message}`;
+  }
+  for (const t of targets) {
+    const problem = goalEngineProblem(t.engine, t.acpAgent, t.a2aAgent);
+    if (problem) return `fallbackEngines: ${problem}`;
+    if (Array.isArray(disallowedTools) && disallowedTools.length > 0 && t.engine !== 'claude' && t.engine !== 'grok') {
+      return `fallbackEngines: disallowedTools is not supported on engine '${t.engine}' (engines claude, grok)`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * A read-only goal on Claude Code, refused: its goal loop runs with permissions
+ * bypassed, and Claude Code's read-only mode, plan mode, holds a loop at its
+ * first plan, so `sandboxMode: 'read-only'` there would be dropped.
+ */
+export const READ_ONLY_CLAUDE_GOAL =
+  "sandboxMode 'read-only' is not supported on a Claude Code goal, which runs with permissions bypassed; put the boundary in launcher, or run the goal on another engine";
+
+function goalReadOnlyProblem(engine: unknown, fallbacks: unknown, sandboxMode: unknown): string | undefined {
+  if (sandboxMode !== 'read-only') return undefined;
+  let targets: string[] = [];
+  try {
+    targets = normalizeFallbackEngines(fallbacks).map((t) => t.engine);
+  } catch {
+    // Reported by goalFallbackProblem.
+  }
+  return engine === 'claude' || targets.includes('claude') ? READ_ONLY_CLAUDE_GOAL : undefined;
+}
+
+/** The session engine a goal on `engine` runs on: a Codex goal is a `codex-app` thread. */
+export function goalSessionEngine(engine: unknown): EngineType {
+  return !engine || engine === 'codex' || engine === 'codex-app' ? 'codex-app' : (engine as EngineType);
+}
+
+/**
+ * Why a goal node's `command` (or a `mode` it was given) cannot run, if it cannot: a goal is a mode
+ * of its own, and a command goes through clawo's goal turns, so not on an engine that runs its goal
+ * loop itself (Claude Code, Codex, `nativeGoal`). `engine` is the session engine the goal starts on.
+ */
+export function goalCommandProblem(
+  spec: Pick<GoalNode, 'command' | 'nativeGoal'> & { mode?: unknown },
+  engine: EngineType | undefined,
+): string | undefined {
+  if (spec.mode !== undefined) return 'a goal takes no mode: a goal is a mode of its own';
+  if (spec.command === undefined) return undefined;
+  if (typeof spec.command !== 'string' || !spec.command.trim().replace(/^\//, '').trim()) {
+    return 'command must name an engine command, e.g. /boost';
+  }
+  if (spec.nativeGoal) return "command goes through clawo's goal turns, and nativeGoal runs the engine's own loop";
+  if (engine === 'claude' || engine === 'codex' || engine === 'codex-app') {
+    return `command goes through clawo's goal turns, and ${engine === 'claude' ? 'Claude Code' : 'Codex'} runs its goal loop itself`;
+  }
+  return undefined;
+}
+
+/**
+ * The `fallbackEngines` a goal runs with: its own, else the defaults file's for
+ * its engine. `executeGoalNode` builds its engines from this list, so it is the
+ * list `validateSpec` checks. `source` names the defaults file when the list is its.
+ */
+export function goalFallbackEngines(engine: unknown, own: unknown): { fallbacks: unknown; source?: string } {
+  if (own !== undefined) return { fallbacks: own };
+  const session = goalSessionEngine(engine);
+  const fallbacks = sessionDefaults(session).fields.fallbackEngines;
+  return fallbacks === undefined
+    ? { fallbacks }
+    : { fallbacks, source: `the defaults file's fallbackEngines for engine '${session}' (${configPath()})` };
+}
+
+/** What is wrong with a goal's engines: its own under its sandbox, then the fallbacks it runs with. */
+function goalEnginesProblem(
+  engine: unknown,
+  own: unknown,
+  disallowedTools: unknown,
+  sandboxMode: unknown,
+): string | undefined {
+  const onItsEngine = goalReadOnlyProblem(engine, undefined, sandboxMode);
+  if (onItsEngine) return onItsEngine;
+  const { fallbacks, source } = goalFallbackEngines(engine, own);
+  const problem =
+    goalFallbackProblem(fallbacks, disallowedTools) ?? goalReadOnlyProblem(undefined, fallbacks, sandboxMode);
+  return problem && source ? `${problem}; the fallbackEngines are ${source}` : problem;
 }
 
 export function validateSpec(spec: WorkflowSpec): void {
@@ -556,10 +859,24 @@ export function validateSpec(spec: WorkflowSpec): void {
     if (node.timeoutMs !== undefined && (!Number.isFinite(node.timeoutMs) || node.timeoutMs <= 0)) {
       throw new Error(`Node '${node.id}': timeoutMs must be a positive number`);
     }
+    const lock = (node as { workspaceLock?: unknown }).workspaceLock;
+    if (lock !== undefined && lock !== 'serialize' && lock !== 'off') {
+      throw new Error(`Node '${node.id}': workspaceLock must be serialize or off`);
+    }
+    if (node.kind === 'goal' && node.workspaceLockTimeoutMs !== undefined) {
+      const wait = node.workspaceLockTimeoutMs as unknown;
+      if (typeof wait !== 'number' || !Number.isFinite(wait) || wait <= 0) {
+        throw new Error(`Node '${node.id}': workspaceLockTimeoutMs must be a positive number`);
+      }
+    }
     // Refused, not mapped: a goal that named an engine the node does not know
     // would run somewhere else without a word.
     if (node.kind === 'goal' && node.engine !== undefined) {
-      const problem = goalEngineProblem(node.engine, node.acpAgent);
+      const problem = goalEngineProblem(node.engine, node.acpAgent, node.a2aAgent);
+      if (problem) throw new Error(`Node '${node.id}': ${problem}`);
+    }
+    if (node.kind === 'goal') {
+      const problem = goalEnginesProblem(node.engine, node.fallbackEngines, node.disallowedTools, node.sandboxMode);
       if (problem) throw new Error(`Node '${node.id}': ${problem}`);
     }
     if (node.kind === 'fanout') {
@@ -568,7 +885,11 @@ export function validateSpec(spec: WorkflowSpec): void {
         if (typeof a.objective !== 'string' || !a.objective.trim()) {
           throw new Error(`Node '${node.id}': agent '${a.name}' has an empty objective`);
         }
-        const problem = goalEngineProblem(a.engine, a.acpAgent);
+        // An empty list is not handed to the agent's goal run (`runGoalAgent`), which then runs the defaults file's.
+        const own = Array.isArray(a.fallbackEngines) && a.fallbackEngines.length === 0 ? undefined : a.fallbackEngines;
+        const problem =
+          goalEngineProblem(a.engine, a.acpAgent, a.a2aAgent) ??
+          goalEnginesProblem(a.engine, own, undefined, a.sandboxMode);
         if (problem) throw new Error(`Node '${node.id}': agent '${a.name}' runs a goal, and ${problem}`);
       }
       if (goals.length > 0 && node.synthesize) {
@@ -592,8 +913,16 @@ export function validateSpec(spec: WorkflowSpec): void {
     }
   }
 
+  for (const node of spec.nodes) {
+    const problem = primitiveProblem(node);
+    if (problem) throw new Error(`Node '${node.id}': ${problem}`);
+  }
+
   if (spec.maxBudgetUsd !== undefined && (typeof spec.maxBudgetUsd !== 'number' || !(spec.maxBudgetUsd > 0))) {
     throw new Error(`Workflow '${spec.name}': maxBudgetUsd must be a positive number of USD`);
+  }
+  if (spec.authoredBy !== undefined && spec.authoredBy !== 'agent') {
+    throw new Error(`Workflow '${spec.name}': authoredBy is 'agent' or absent`);
   }
   if (spec.maxNodeVisits !== undefined && (!Number.isInteger(spec.maxNodeVisits) || spec.maxNodeVisits < 1)) {
     throw new Error(`Workflow '${spec.name}': maxNodeVisits must be a positive integer`);
@@ -611,9 +940,222 @@ export function validateSpec(spec: WorkflowSpec): void {
       for (const route of node.routes ?? []) {
         check(route.to, `Router '${node.id}' route`);
         if (!route.when?.type) throw new Error(`Router '${node.id}' has a route with no condition`);
+        const problem = conditionProblem(route.when, ids);
+        if (problem) throw new Error(`Router '${node.id}': ${problem}`);
+      }
+    }
+    if (node.kind === 'map') {
+      check(node.over.node, `Map '${node.id}' over`);
+      if (node.over.node === node.id) throw new Error(`Map '${node.id}' cannot map over its own output`);
+    }
+    if (node.kind === 'agent' && node.mergeBranchesOf !== undefined) {
+      if (!Array.isArray(node.mergeBranchesOf)) throw new Error(`Node '${node.id}': mergeBranchesOf must be a list`);
+      for (const id of node.mergeBranchesOf) {
+        const source = spec.nodes.find((n) => n.id === id);
+        if (!source || (source.kind !== 'map' && source.kind !== 'fanout')) {
+          throw new Error(`Node '${node.id}': mergeBranchesOf names no map or fanout node ('${String(id)}')`);
+        }
+      }
+    }
+    if (node.kind === 'verifier' && node.candidates !== undefined) {
+      const source = spec.nodes.find((n) => n.id === node.candidates);
+      if (!source || source.kind !== 'fanout') {
+        throw new Error(`Verifier '${node.id}': candidates names no fanout node ('${node.candidates}')`);
+      }
+      if (!source.agents.some((a) => a.workspace === 'worktree')) {
+        throw new Error(
+          `Verifier '${node.id}': the agents of '${node.candidates}' have no branches to pick from; give them workspace: 'worktree'`,
+        );
       }
     }
   }
+}
+
+/** Why a JSON Schema as a node takes it is not one, if it is not. */
+function schemaProblem(schema: unknown, where: string): string | undefined {
+  if (schema === undefined) return undefined;
+  const ok =
+    (typeof schema === 'string' && schema.trim() !== '') ||
+    (!!schema && typeof schema === 'object' && !Array.isArray(schema));
+  return ok ? undefined : `${where}jsonSchema must be a JSON Schema object, its JSON text, or a file path`;
+}
+
+/** Why an engine list (`"codex"`, `"claude:opus"`, `"acp:<preset>"`) cannot be used, if it cannot. */
+function engineListProblem(list: unknown, what: string): string | undefined {
+  if (!Array.isArray(list) || list.length === 0) return `${what} must be a non-empty list of engines`;
+  for (const entry of list) {
+    try {
+      const target = normalizeFallbackTarget(entry);
+      // Credentials for a custom engine travel only through the start's secrets, by agent name.
+      if (target.engine === 'custom') return `${what}: a custom engine cannot be named here`;
+    } catch (err) {
+      return `${what}: ${(err as Error).message.replace(/a fallback engine/g, 'an engine')}`;
+    }
+  }
+  return undefined;
+}
+
+const positiveInt = (v: unknown, max = Number.MAX_SAFE_INTEGER): boolean =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= max;
+
+/**
+ * What is wrong with the parts of a node the workflow primitives added
+ * (structured output, worktree agents, map, swarm, candidates, goal judges).
+ * Refused at start, not when the node runs: a map whose engines cannot be read
+ * would otherwise fail after the nodes before it had spent their budget.
+ */
+function primitiveProblem(node: NodeSpec): string | undefined {
+  switch (node.kind) {
+    case 'agent':
+      return memberProblem(node, '') ?? schemaProblem(node.jsonSchema, '');
+    case 'council':
+      for (const a of node.agents ?? []) {
+        const m = memberProblem(a, `agent '${a.name}': `);
+        if (m) return m;
+      }
+      return undefined;
+    case 'fanout':
+      for (const a of node.agents ?? []) {
+        const m =
+          a.objective !== undefined
+            ? goalCommandProblem(a, goalSessionEngine(a.engine))
+            : memberProblem(a, `agent '${a.name}': `);
+        if (m) return a.objective !== undefined ? `agent '${a.name}' runs a goal, and ${m}` : m;
+        const s = schemaProblem(a.jsonSchema, `agent '${a.name}': `);
+        if (s) return s;
+        if (a.workspace !== undefined && a.workspace !== 'worktree') {
+          return `agent '${a.name}': workspace is 'worktree' or absent`;
+        }
+        if (a.workspace === 'worktree' && a.cwd) {
+          return `agent '${a.name}': a worktree agent works in its worktree; drop its cwd`;
+        }
+      }
+      return undefined;
+    case 'map': {
+      if (!node.over || typeof node.over.node !== 'string' || !node.over.node) {
+        return 'over must name the node whose structured output it maps ({ node, field })';
+      }
+      if (node.over.field !== undefined && typeof node.over.field !== 'string') return 'over.field must be a string';
+      if (!node.agent || typeof node.agent.prompt !== 'string' || !node.agent.prompt.trim()) {
+        return 'agent.prompt must be a non-empty prompt template';
+      }
+      if (node.agent.engine === 'custom') return 'a map agent cannot run on a custom engine';
+      const member = memberProblem(node.agent, 'agent.');
+      if (member) return member;
+      if (node.agent.workspace !== undefined && node.agent.workspace !== 'worktree') {
+        return "agent.workspace is 'worktree' or absent";
+      }
+      if (node.agent.workspace === 'worktree' && node.agent.cwd) {
+        return 'each item works in its own worktree; drop agent.cwd';
+      }
+      if (node.maxItems !== undefined && !positiveInt(node.maxItems, MAP_MAX_ITEMS)) {
+        return `maxItems must be a whole number from 1 to ${MAP_MAX_ITEMS}`;
+      }
+      if (node.concurrency !== undefined && !positiveInt(node.concurrency)) {
+        return 'concurrency must be a positive whole number';
+      }
+      if (node.maxBudgetUsd !== undefined && !(typeof node.maxBudgetUsd === 'number' && node.maxBudgetUsd > 0)) {
+        return 'maxBudgetUsd must be a positive number of USD';
+      }
+      if (node.engines !== undefined) {
+        const problem = engineListProblem(node.engines, 'engines');
+        if (problem) return problem;
+      }
+      return schemaProblem(node.agent.jsonSchema, 'agent.');
+    }
+    case 'swarm': {
+      if (typeof node.task !== 'string' || !node.task.trim()) return 'a swarm needs a task';
+      if (node.coordinator !== undefined && (typeof node.coordinator !== 'object' || node.coordinator === null)) {
+        return 'coordinator must be an object (engine, model, permissions)';
+      }
+      if (node.coordinator?.engine === 'custom') return 'a swarm coordinator cannot run on a custom engine';
+      if (node.coordinator?.mode !== undefined || node.coordinator?.command !== undefined) {
+        return 'a swarm coordinator runs its own turns; give a worker a mode or command (<swarm-add mode command>)';
+      }
+      try {
+        normalizeSwarm(node.swarm ?? {});
+      } catch (err) {
+        return (err as Error).message;
+      }
+      return undefined;
+    }
+    case 'verifier': {
+      if (node.candidates !== undefined && (typeof node.candidates !== 'string' || !node.candidates)) {
+        return 'candidates must name a fanout node';
+      }
+      if (node.select !== undefined && node.candidates === undefined) return 'select needs candidates';
+      const judges = node.select?.judges;
+      if (judges !== undefined) {
+        if (!Array.isArray(judges) || judges.length === 0) return 'select.judges must be a non-empty list';
+        if (judges.some((j) => !j || typeof j !== 'object' || j.engine === 'custom')) {
+          return 'select.judges must be engine bindings ({ engine, model }), not custom engines';
+        }
+      }
+      const bound = [...(node.fixer ? [node.fixer] : []), ...(Array.isArray(judges) ? judges : [])];
+      if (bound.some((b) => b.mode !== undefined || b.command !== undefined)) {
+        return 'a fixer and a judge take no mode or command: each is a session of its own turns';
+      }
+      if (node.select?.metric !== undefined && typeof node.select.metric !== 'string') {
+        return 'select.metric must name a metric check of the contract';
+      }
+      return undefined;
+    }
+    case 'goal': {
+      const command = goalCommandProblem(node, goalSessionEngine(node.engine));
+      if (command) return command;
+      const judge = node.judge;
+      if (judge === undefined || typeof judge === 'boolean') return undefined;
+      const spec = Array.isArray(judge) ? { engines: judge } : judge;
+      if (!spec || typeof spec !== 'object') return 'judge is true, a list of engines, or { engines, maxRounds }';
+      const problem = engineListProblem(spec.engines, 'judge.engines');
+      if (problem) return problem;
+      if (spec.maxRounds !== undefined && !positiveInt(spec.maxRounds, 10)) {
+        return 'judge.maxRounds must be a whole number from 1 to 10';
+      }
+      if (spec.timeoutMs !== undefined && !(typeof spec.timeoutMs === 'number' && spec.timeoutMs > 0)) {
+        return 'judge.timeoutMs must be a positive number';
+      }
+      return undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * What is wrong with a member's `mode` or `command` (`member-run.ts`), if anything: refused at
+ * start rather than at the member's turn. A mode does not go with a reply schema, which decides
+ * how the turn's reply is read (`modeClash` refuses the send).
+ */
+function memberProblem(member: MemberRun & { jsonSchema?: unknown }, where: string): string | undefined {
+  const problem = memberRunProblem(member);
+  if (problem) return `${where}${problem}`;
+  if (member.mode !== undefined && member.jsonSchema !== undefined) {
+    return `${where}mode and jsonSchema cannot be combined: a mode returns its own result`;
+  }
+  return undefined;
+}
+
+/** What is wrong with a router condition the primitives added, nested ones included. */
+function conditionProblem(cond: RouterCondition, ids: Set<string>, depth = 0): string | undefined {
+  if (depth > 6) return 'conditions nest more than six deep';
+  if (cond.type === 'and') {
+    if (!Array.isArray(cond.all)) return "an 'and' condition needs a list in all";
+    for (const c of cond.all) {
+      const problem = c?.type
+        ? conditionProblem(c, ids, depth + 1)
+        : "an 'and' condition holds a condition with no type";
+      if (problem) return problem;
+    }
+    return undefined;
+  }
+  if (cond.type !== 'structured_eq') return undefined;
+  if (typeof cond.node !== 'string' || !ids.has(cond.node)) {
+    return `structured_eq names unknown node '${String(cond.node)}'`;
+  }
+  if (typeof cond.field !== 'string') return 'structured_eq needs a field (a dotted path; empty for the whole value)';
+  if (!isScalar(cond.value)) return 'structured_eq compares with a string, number, boolean or null';
+  return undefined;
 }
 
 /**
@@ -628,8 +1170,9 @@ export interface EngineDefaults {
 }
 
 /**
- * The engine each `agent`, `goal`, fan-out and council agent runs on, written
- * into the spec where it names none.
+ * The engine each `agent`, `goal`, fan-out and council agent, map agent, swarm
+ * coordinator and repairing verifier's fixer runs on, written into the spec where
+ * it names none.
  *
  * Done when the run starts, from the configured default, so the run keeps that
  * engine for good: a resume after the default changed must not hand a Codex
@@ -650,6 +1193,21 @@ export function stampEngines(spec: WorkflowSpec, defaults: EngineDefaults): Work
       );
       return { ...node, agents } as typeof node;
     }
+    if (node.kind === 'map' && node.agent && !node.agent.engine) {
+      changed = true;
+      return { ...node, agent: { ...node.agent, engine: defaults.session } };
+    }
+    if (node.kind === 'swarm' && !node.coordinator?.engine) {
+      changed = true;
+      return { ...node, coordinator: { ...node.coordinator, engine: defaults.session } };
+    }
+    // A verifier that repairs on red starts a fixer: its engine is recorded, and the run's limits are
+    // checked against it, rather than a default read when the first round starts.
+    const contract = node.kind === 'verifier' ? (node.contract === 'run' ? spec.contract : node.contract) : undefined;
+    if (node.kind === 'verifier' && !node.fixer?.engine && (contract?.fixOnFailureRounds ?? 0) > 0) {
+      changed = true;
+      return { ...node, fixer: { ...node.fixer, engine: defaults.session } };
+    }
     return node;
   });
   return changed ? { ...spec, nodes } : spec;
@@ -665,10 +1223,12 @@ function configuredEngines(): EngineDefaults {
     session,
     goal: () => {
       if (session === 'codex' || session === 'codex-app') return 'codex';
-      // `acp` needs a preset the default does not carry; custom and the legacy engines run no goal.
-      if (session !== 'acp' && GOAL_ENGINES.includes(session as GoalEngine)) return session as GoalEngine;
+      // `acp` and `a2a` need an agent the default does not carry; custom and the legacy engines run no goal.
+      if (session !== 'acp' && session !== 'a2a' && GOAL_ENGINES.includes(session as GoalEngine)) {
+        return session as GoalEngine;
+      }
       throw new Error(
-        `A goal cannot run on the default engine ${session}: give the goal an engine (--claude, --codex, --agy, --grok, --opencode or --acp <preset>)`,
+        `A goal cannot run on the default engine ${session}: give the goal an engine (--claude, --codex, --agy, --grok, --cursor, --opencode, --acp <preset> or --a2a <agent>)`,
       );
     },
   };
@@ -691,7 +1251,9 @@ export class RunKernel extends EventEmitter {
   private readonly nodeTimeoutMs: number;
   private readonly live = new Map<string, RunHandle>();
   /** Gate answers given while their run was not live, keyed by run id; see `approveStored`. */
-  private readonly _presetGates = new Map<string, { nodeId: string; approved: boolean }>();
+  private readonly _presetGates = new Map<string, { nodeId: string; approved: boolean; comment?: string }>();
+  /** How a subflow names a workflow it runs, for the forum's roster; set by the subflow executor. */
+  private _subflowResolver?: (name: string) => WorkflowSpec | undefined;
   /**
    * This kernel's identity as a run owner.
    *
@@ -715,6 +1277,14 @@ export class RunKernel extends EventEmitter {
     this.logger = opts.logger ?? createConsoleLogger('kernel');
     this.executors = opts.executors ?? {};
     this.nodeTimeoutMs = opts.nodeTimeoutMs ?? DEFAULT_NODE_TIMEOUT_MS;
+    if (!forumSpoolsPruned) {
+      forumSpoolsPruned = true;
+      try {
+        pruneForumSpools();
+      } catch (err) {
+        this.logger.warn?.(`[kernel] could not prune forum spools: ${(err as Error).message}`);
+      }
+    }
   }
 
   /** Stop and await any live run holding this id, so a reuse cannot overlap it. */
@@ -729,6 +1299,14 @@ export class RunKernel extends EventEmitter {
   /** Register (or replace) the executor for one node kind. */
   setExecutor(kind: NodeKind, executor: NodeExecutor): void {
     this.executors[kind] = executor;
+  }
+
+  /**
+   * How a subflow node's workflow name resolves, so the members of a named
+   * subflow's child run are checked with the rest of the forum's names at start.
+   */
+  setSubflowResolver(resolve: ((name: string) => WorkflowSpec | undefined) | undefined): void {
+    this._subflowResolver = resolve;
   }
 
   /**
@@ -787,22 +1365,38 @@ export class RunKernel extends EventEmitter {
   // ─── Lifecycle ────────────────────────────────────────────────────────────
 
   async start(rawSpec: WorkflowSpec, opts: StartOptions = {}): Promise<RunRecord> {
+    // An agent's spec was held to its session by `normalizeAgentSpec`; what it
+    // may never carry is refused here again, whoever starts it, and it gets
+    // nothing the spec cannot carry (credentials ride in `secrets`).
+    if (rawSpec?.authoredBy === 'agent') {
+      const problems = agentSpecProblems(rawSpec);
+      if (problems.length) throw new Error(`An agent-written workflow was refused: ${problems.join('; ')}`);
+      if (opts.secrets && Object.keys(opts.secrets).length > 0) {
+        throw new Error('An agent-written workflow was refused: it runs with no secrets');
+      }
+    }
+    if (opts.parentSession !== undefined && (typeof opts.parentSession !== 'string' || !opts.parentSession.trim())) {
+      throw new Error('StartOptions.parentSession must name a session');
+    }
+    const permissionLimits = normalizePermissionLimits(opts.permissionLimits, 'StartOptions.permissionLimits');
     let spec = stampEngines(prepareSpec(normalizeSpecContracts(rawSpec, opts.contract)), configuredEngines());
     validateSpec(spec);
     checkSpecDirs(spec, opts.cwd);
     if (spec.forum !== undefined) {
       const forum = normalizeForumConfig(spec.forum, `Workflow '${spec.name}': forum`);
       if (forum) {
-        const bad = forumTeam(spec).filter((n) => !isForumName(n));
+        const resolveSubflow = (n: SubflowNode): WorkflowSpec | undefined =>
+          typeof n.workflow === 'string' ? this._subflowResolver?.(n.workflow) : undefined;
+        const bad = forumTeam(spec, { resolveSubflow }).filter((n) => !isForumName(n) || isReservedForumName(n));
         if (bad.length) {
           throw new Error(
-            `Workflow '${spec.name}': forum names must be letters, digits, '.', '_' or '-' (at most 64): ${bad.join(', ')}`,
+            `Workflow '${spec.name}': forum names must be letters, digits, '.', '_' or '-' (at most 64), and not user or orchestrator: ${bad.join(', ')}`,
           );
         }
       }
       spec.forum = forum;
     }
-    if (opts.forum && !(isValidRunId(opts.forum.runId) && isForumName(opts.forum.agent))) {
+    if (opts.forum && !validBinding(opts.forum)) {
       throw new Error('StartOptions.forum names an invalid run or agent');
     }
     const runId = opts.runId || `wf-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
@@ -840,12 +1434,24 @@ export class RunKernel extends EventEmitter {
       updatedAt: now,
       nodes,
       costUsd: 0,
-      ...(opts.forum ? { forum: { runId: opts.forum.runId, agent: opts.forum.agent } } : {}),
+      ...(opts.forum
+        ? {
+            forum: {
+              runId: opts.forum.runId,
+              agent: opts.forum.agent,
+              ...(opts.forum.prefix ? { prefix: opts.forum.prefix } : {}),
+            },
+          }
+        : {}),
       ...(isolation ? { isolation } : {}),
+      ...(opts.parentSession ? { parentSession: opts.parentSession } : {}),
+      ...(permissionLimits ? { permissionLimits } : {}),
     };
     // The rules this run is verified under, named once, here.
     const contractHashes = specContractHashes(spec);
     if (contractHashes) record.contractHashes = contractHashes;
+    const selfAssessed = selfAssessedContracts(spec, opts.contract !== undefined);
+    if (selfAssessed) record.selfAssessed = selfAssessed;
 
     if (opts.secrets) this._secrets.set(runId, opts.secrets);
     if (opts.tag) this._tags.set(runId, opts.tag);
@@ -1002,6 +1608,7 @@ export class RunKernel extends EventEmitter {
           draft.outcome = 'unverified';
           draft.outcomeReason = undefined;
           draft.verdict = undefined;
+          if (draft.selfAssessed) delete draft.selfAssessed.passed;
         }
         draft.error = undefined;
         // Back to work in the run's worktree: the branch holds what it left.
@@ -1026,25 +1633,25 @@ export class RunKernel extends EventEmitter {
    * so the unconsumed ones are the tail of the log. A node that died holding some
    * never recorded them, and they go to its retry: at-least-once, like the node.
    */
-  private _unconsumedSteers(runId: string): string[] {
+  private _unconsumedSteers(runId: string): SteerEntry[] {
     let events: ReturnType<typeof readEvents>;
     try {
       events = readEvents(runId);
     } catch {
       return [];
     }
-    const texts: string[] = [];
+    const steers: SteerEntry[] = [];
     let consumed = 0;
     for (const e of events) {
-      if (e.type === 'steer') texts.push(e.text);
+      if (e.type === 'steer') steers.push({ text: e.text, ...(e.postId ? { postId: e.postId } : {}) });
       else if (e.type === 'steer_consumed') consumed += e.count;
     }
-    return texts.slice(consumed);
+    return steers.slice(consumed);
   }
 
   cancel(runId: string): boolean {
     const handle = this.live.get(runId);
-    if (!handle) return false;
+    if (!handle) return this._cancelDetached(runId);
     handle.signal.aborted = true;
     handle.gate?.resolve(false);
     // Reach the engines too. Setting a flag only works for runners that check
@@ -1066,25 +1673,119 @@ export class RunKernel extends EventEmitter {
     return true;
   }
 
-  /** Queue text for the current (or next) agent node. */
+  /**
+   * Cancel a run this kernel is not running: one a shutdown suspended, or one whose process ended without
+   * stopping it. Such a run runs again only when resumed, so a cancel has to end it here: the run is claimed
+   * (refused while another live process holds it, which must cancel it itself), read again under the claim, its
+   * interrupted nodes and the run are marked cancelled, and the claim is handed back. Nothing is executed.
+   */
+  private _cancelDetached(runId: string): boolean {
+    let record = loadRun(runId);
+    if (!record || isTerminalRunState(record.state) || !runIsDetached(record)) return false;
+    let guard: RunGuard;
+    try {
+      guard = acquireLease(runId, this.ownerId);
+    } catch {
+      return false;
+    }
+    // Another process may have resumed or finished it between the read and the claim.
+    record = loadRun(runId);
+    if (!record || isTerminalRunState(record.state)) {
+      releaseLease(guard);
+      return false;
+    }
+    const { txn, signal } = this._open(guard, record);
+    signal.aborted = true;
+    const handle: RunHandle = {
+      txn,
+      signal,
+      steer: [],
+      inflight: new Set(),
+      secrets: {},
+      handles: new Map(),
+      done: Promise.resolve(txn.record),
+    };
+    for (const node of Object.values(record.nodes)) {
+      if (node.state === 'running') this._setNodeState(handle, node.id, 'cancelled');
+    }
+    txn.apply((draft) => {
+      draft.suspended = undefined;
+      // A goal node reports its spend to the run when it returns, the part of its checkpoint's `costUsd` not yet
+      // in `reportedCostUsd`. One that will never return reports it here, or the run's cost leaves it out.
+      for (const node of Object.values(draft.nodes)) {
+        if (draft.spec.nodes.find((n) => n.id === node.id)?.kind !== 'goal') continue;
+        const data = node.data as { costUsd?: number; reportedCostUsd?: number } | undefined;
+        const unreported = (data?.costUsd ?? 0) - (data?.reportedCostUsd ?? 0);
+        if (!data || !(unreported > 0)) continue;
+        draft.costUsd = (draft.costUsd ?? 0) + unreported;
+        node.data = { ...data, reportedCostUsd: data.costUsd };
+      }
+    });
+    // Writes the terminal state, saves an isolated run's worktree, records the outcome and hands the claim back.
+    const ended = this._setRunState(handle, 'cancelled');
+    if (!ended) releaseLease(guard);
+    for (const node of Object.values(txn.record.nodes)) {
+      if (node.childRunId) this.cancel(node.childRunId);
+    }
+    return ended;
+  }
+
+  /**
+   * Queue text for the current (or next) agent node.
+   *
+   * The steer is also the user's post on the run's forum (`FIX: …`), written
+   * first so the queued steer and its `steer` event carry the post's id: agents
+   * running on the forum get it pushed at once, and a node that is handed both
+   * the push and the queued steer (a goal) hands it over once. The queue keeps
+   * its accounting: the next agent or goal node to start takes every steer not
+   * yet consumed, and the log replays them after a restart.
+   */
   steer(runId: string, text: string): boolean {
     const handle = this.live.get(runId);
     if (!handle) return false;
-    handle.steer.push(text);
+    const postId = this._steerPost(handle.txn, text);
+    handle.steer.push({ text, ...(postId ? { postId } : {}) });
     handle.txn.emit({
       ts: new Date().toISOString(),
       type: 'steer',
       node: handle.txn.record.currentNode ?? '',
       text,
+      ...(postId ? { postId } : {}),
     });
     return true;
   }
 
-  /** Answer a parked `human_gate` in a run that is live in this process. */
-  approve(runId: string, approved: boolean): boolean {
+  /** A steer as the user's post on the run's forum; its id, or undefined when it could not be written. */
+  private _steerPost(txn: RunTxn, text: string): string | undefined {
+    if (txn.finished) return undefined;
+    const forum = runForum(txn.record);
+    try {
+      return forumRuntimeAppend(forum.id, {
+        from: 'user',
+        title: steerTitle(text),
+        body: text,
+        // A run on another run's forum under one agent name (a fan-out's goal
+        // agent) is steered as that agent, not the whole forum.
+        ...(forum.agent ? { to: [forum.agent] } : {}),
+        data: { kind: 'steer', runId: txn.guard.runId },
+      }).post.id;
+    } catch (err) {
+      this.logger.warn?.(
+        `[kernel ${txn.guard.runId}] could not post the steer to the forum: ${(err as Error).message}`,
+      );
+      return undefined;
+    }
+  }
+
+  /**
+   * Answer a parked `human_gate` in a run that is live in this process.
+   * `comment` is posted with the answer on the run's forum and queued as a steer
+   * for the next agent.
+   */
+  approve(runId: string, approved: boolean, comment?: string): boolean {
     const handle = this.live.get(runId);
     if (!handle?.gate) return false;
-    handle.gate.resolve(approved);
+    handle.gate.resolve(approved, comment);
     return true;
   }
 
@@ -1096,14 +1797,14 @@ export class RunKernel extends EventEmitter {
    * was waiting at and the run is resumed; when it reaches that gate again, the
    * answer is waiting. Attaching it before resuming leaves nothing to race.
    */
-  async approveStored(runId: string, approved: boolean): Promise<boolean> {
-    if (this.approve(runId, approved)) return true;
+  async approveStored(runId: string, approved: boolean, comment?: string): Promise<boolean> {
+    if (this.approve(runId, approved, comment)) return true;
     if (this.live.has(runId)) return false;
     const record = loadRun(runId);
     const gateId = record?.currentNode;
     if (!record || record.state !== 'awaiting_human' || !gateId) return false;
     if (record.nodes[gateId]?.state !== 'awaiting_human') return false;
-    this._presetGates.set(runId, { nodeId: gateId, approved });
+    this._presetGates.set(runId, { nodeId: gateId, approved, ...(comment ? { comment } : {}) });
     try {
       await this.resume(runId);
     } catch (err) {
@@ -1144,6 +1845,15 @@ export class RunKernel extends EventEmitter {
 
   get(runId: string): RunRecord | undefined {
     return loadRun(runId);
+  }
+
+  /**
+   * The records of the runs this process runs now, as they stand in memory: what
+   * the session manager reads a session's runs (`RunRecord.parentSession`) from
+   * while they run — their spend so far, their being busy — without a disk read.
+   */
+  liveRecords(): RunRecord[] {
+    return [...this.live.values()].map((h) => h.txn.record);
   }
 
   /**
@@ -1194,6 +1904,14 @@ export class RunKernel extends EventEmitter {
     this._tags.delete(runId);
     if (!claimed) return false;
     deleteRunDir(runId, this.logger);
+    // Its forum goes with it: the live hub stops and the spool is removed, so a
+    // late forum write cannot bring the run directory back and a run that takes
+    // the id next starts on an empty forum.
+    try {
+      discardForum(runId);
+    } catch (err) {
+      this.logger.warn?.(`[kernel] could not remove the forum of run '${runId}': ${(err as Error).message}`);
+    }
     return true;
   }
 
@@ -1242,7 +1960,7 @@ export class RunKernel extends EventEmitter {
 
   // ─── Execution ────────────────────────────────────────────────────────────
 
-  private _launch(txn: RunTxn, signal: { aborted: boolean }, steer: string[] = []): void {
+  private _launch(txn: RunTxn, signal: { aborted: boolean }, steer: SteerEntry[] = []): void {
     const runId = txn.guard.runId;
     const handle: RunHandle = {
       txn,
@@ -1328,6 +2046,15 @@ export class RunKernel extends EventEmitter {
     );
     if (!ok) return false;
     if (terminal) this._recordOutcome(txn.record);
+    // A run that owns its forum is done with the spool; the store keeps the
+    // forum, and a restart or a later post puts the spool back from it.
+    if (terminal && runForum(txn.record).id === txn.guard.runId) {
+      try {
+        retireForumSpool(txn.guard.runId);
+      } catch (err) {
+        this.logger.warn?.(`[kernel ${txn.guard.runId}] could not retire the forum spool: ${(err as Error).message}`);
+      }
+    }
     // Hand the run back once it is over, so another owner can pick it up
     // without waiting out the lease. After the writes, never before.
     if (terminal) this._scheduleRelease(txn.guard);
@@ -1347,19 +2074,38 @@ export class RunKernel extends EventEmitter {
       );
       for (const node of record.spec.nodes) {
         if (node.kind !== 'goal') continue;
-        const data = record.nodes[node.id]?.data as { costUsd?: number; engine?: string; model?: string } | undefined;
+        const data = record.nodes[node.id]?.data as
+          | {
+              costUsd?: number;
+              engine?: string;
+              model?: string;
+              spentBefore?: Array<{ engine: string; model?: string; costUsd: number }>;
+            }
+          | undefined;
         if (!data?.engine || !data.costUsd) continue;
-        const same = agents.find((a) => a.engine === data.engine && a.model === data.model);
-        if (same) {
-          same.costUsd = Math.round((same.costUsd + data.costUsd) * 10000) / 10000;
-          same.turns += 1;
-        } else {
-          agents.push({
-            engine: data.engine,
-            ...(data.model ? { model: data.model } : {}),
-            costUsd: data.costUsd,
-            turns: 1,
-          });
+        // A goal that moved engines on usage limits spent on each of them. A goal's turns have no rows of
+        // their own: each part's version is the one this process read for its engine.
+        const before = data.spentBefore ?? [];
+        const earlier = before.reduce((sum, p) => sum + (p.costUsd || 0), 0);
+        const parts = [...before, { engine: data.engine, model: data.model, costUsd: data.costUsd - earlier }];
+        for (const part of parts) {
+          if (!(part.costUsd > 0)) continue;
+          const engineVersion = knownVersionOfEngine(part.engine);
+          const same = agents.find(
+            (a) => a.engine === part.engine && a.model === part.model && a.engineVersion === engineVersion,
+          );
+          if (same) {
+            same.costUsd = Math.round((same.costUsd + part.costUsd) * 10000) / 10000;
+            same.turns += 1;
+          } else {
+            agents.push({
+              engine: part.engine,
+              ...(part.model ? { model: part.model } : {}),
+              costUsd: Math.round(part.costUsd * 10000) / 10000,
+              turns: 1,
+              ...(engineVersion ? { engineVersion } : {}),
+            });
+          }
         }
       }
       const ended = record.endedAt ?? new Date().toISOString();
@@ -1378,6 +2124,7 @@ export class RunKernel extends EventEmitter {
           ...(record.spec.contract?.id ? { contractId: record.spec.contract.id } : {}),
           ...(record.evidenceId ? { evidenceId: record.evidenceId } : {}),
           ...(record.isolation ? { branch: record.isolation.branch } : {}),
+          ...(record.parentSession ? { parentSession: record.parentSession } : {}),
         },
         this.logger,
       );
@@ -1592,6 +2339,7 @@ export class RunKernel extends EventEmitter {
 
       const result = await this._runWithRetry(handle, spec);
       if (txn.finished) return txn.record;
+      handle.steerTakenEntries = [];
       if (handle.steerTaken) {
         const count = handle.steerTaken;
         handle.steerTaken = 0;
@@ -1650,6 +2398,7 @@ export class RunKernel extends EventEmitter {
         // `continue` — record it and move on.
       } else {
         this._setNodeState(handle, nodeId, 'succeeded');
+        this._handover(txn, spec, result);
       }
 
       if (spec.kind === 'router') {
@@ -1668,9 +2417,22 @@ export class RunKernel extends EventEmitter {
     const maxAttempts = (spec.retry?.max ?? 0) + 1;
     // Autoloops and goals own their long-lived timeout policy. An explicit node
     // timeout is still honoured, but the kernel's generic 30-minute default must
-    // not end a healthy loop merely because it is still running.
+    // not end a healthy loop merely because it is still running. A fan-out's
+    // default is its agents' worst case, one after another.
     const timeoutMs =
-      spec.timeoutMs ?? (spec.kind === 'autoloop' || spec.kind === 'goal' ? undefined : this.nodeTimeoutMs);
+      spec.timeoutMs ??
+      (spec.kind === 'autoloop' || spec.kind === 'goal'
+        ? undefined
+        : spec.kind === 'fanout'
+          ? fanoutAgentsBudget(spec.agents, spec.synthesize, spec.agentTimeoutMs)
+          : spec.kind === 'map'
+            ? mapNodeBudget(spec)
+            : spec.kind === 'swarm'
+              ? SWARM_NODE_TIMEOUT_MS
+              : spec.kind === 'agent'
+                ? // An agent that runs as a mode or through a command gets at least that run's time.
+                  memberTurnTimeoutMs(spec, this.nodeTimeoutMs)
+                : this.nodeTimeoutMs);
     let last: NodeResult = { ok: false, error: 'not attempted' };
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -1684,6 +2446,22 @@ export class RunKernel extends EventEmitter {
       // A node sees one signal that is the union of "this attempt gave up" and
       // "the whole run was cancelled"; the kernel keeps them apart.
       const attemptSignal = { aborted: false };
+      const takeSteerEntries = (): SteerEntry[] => {
+        const taken = handle.steer.splice(0, handle.steer.length);
+        handle.steerTaken = (handle.steerTaken ?? 0) + taken.length;
+        handle.steerTakenEntries = [...(handle.steerTakenEntries ?? []), ...taken];
+        return taken;
+      };
+      const runForumOf = runForum(txn.record);
+      const forum = {
+        id: runForumOf.id,
+        config: runForumOf.config,
+        exposed: runForumOf.exposed,
+      };
+      const forumSelf =
+        spec.kind === 'agent' || spec.kind === 'goal'
+          ? memberNameFor(runForumOf, spec.forumName ?? spec.id)
+          : runForumOf.agent;
       // What this attempt published to stop it, for its own timeout.
       let attemptHandle: unknown;
       const ctx: NodeContext = {
@@ -1694,8 +2472,9 @@ export class RunKernel extends EventEmitter {
           return txn.record;
         },
         cwd: txn.record.cwd,
+        ...(txn.record.parentSession ? { parentSession: txn.record.parentSession } : {}),
         attempt,
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs, deadlineAt: Date.now() + Math.min(timeoutMs, MAX_TIMER_MS) } : {}),
         ...(txn.record.spec.maxBudgetUsd !== undefined
           ? { budgetUsd: Math.max(0, txn.record.spec.maxBudgetUsd - (txn.record.costUsd ?? 0)) }
           : {}),
@@ -1709,10 +2488,37 @@ export class RunKernel extends EventEmitter {
             attemptSignal.aborted = v;
           },
         },
-        takeSteer: () => {
-          const taken = handle.steer.splice(0, handle.steer.length);
-          handle.steerTaken = (handle.steerTaken ?? 0) + taken.length;
-          return taken;
+        takeSteer: () => takeSteerEntries().map((e) => e.text),
+        takeSteerEntries: () => takeSteerEntries(),
+        untakeSteer: (texts) => {
+          const taken = handle.steerTakenEntries ?? [];
+          // The latest taken entry with each text, put back in the order they were taken.
+          const back = new Set<number>();
+          for (const text of texts) {
+            for (let i = taken.length - 1; i >= 0; i--) {
+              if (!back.has(i) && taken[i].text === text) {
+                back.add(i);
+                break;
+              }
+            }
+          }
+          if (back.size === 0) return;
+          const returned = taken.filter((_, i) => back.has(i));
+          handle.steerTakenEntries = taken.filter((_, i) => !back.has(i));
+          handle.steer.unshift(...returned);
+          handle.steerTaken = Math.max(0, (handle.steerTaken ?? 0) - returned.length);
+        },
+        forum: { ...forum, ...(forumSelf ? { self: forumSelf } : {}) },
+        forumPost: async (input) => {
+          if (txn.finished) return undefined;
+          try {
+            return (await forumRuntimePost(forum.id, input)).post;
+          } catch (err) {
+            this.logger.warn?.(
+              `[kernel ${txn.guard.runId}/${spec.id}] could not post to the forum: ${(err as Error).message}`,
+            );
+            return undefined;
+          }
         },
         // Fenced like everything else. It used to be the one context method that
         // wrote unguarded, so a superseded owner's node could still append to the
@@ -1766,15 +2572,83 @@ export class RunKernel extends EventEmitter {
     const runId = handle.txn.guard.runId;
     const preset = this._presetGates.get(runId);
     if (preset) this._presetGates.delete(runId);
-    const approved =
+    const answer =
       preset && preset.nodeId === nodeId
-        ? preset.approved
-        : await new Promise<boolean>((resolve) => {
-            handle.gate = { resolve };
+        ? { approved: preset.approved, comment: preset.comment }
+        : await new Promise<{ approved: boolean; comment?: string }>((resolve) => {
+            handle.gate = { resolve: (approved, comment) => resolve({ approved, comment }) };
           });
     handle.gate = undefined;
-    if (!handle.signal.aborted) this._setRunState(handle, 'running');
-    return approved;
+    // A cancel answers the gate too; it is not the user's answer.
+    if (!handle.signal.aborted) {
+      this._recordGateAnswer(handle, nodeId, answer.approved, answer.comment);
+      this._setRunState(handle, 'running');
+    }
+    return answer.approved;
+  }
+
+  /**
+   * The user's answer at a gate, on the run's forum: `DONE: approved` or
+   * `FAIL: rejected`, answering the gate's ASK, with the comment as its body.
+   * The comment is also queued as a steer, so the next agent hears it whether
+   * or not the run's agents are on the forum. The decision itself is the
+   * gate's resolution, never this post.
+   */
+  private _recordGateAnswer(handle: RunHandle, nodeId: string, approved: boolean, comment: string | undefined): void {
+    const txn = handle.txn;
+    if (txn.finished) return;
+    const runId = txn.guard.runId;
+    const forum = runForum(txn.record);
+    const said = comment?.trim() ? comment : undefined;
+    let postId: string | undefined;
+    try {
+      const ask = gateAsk(forum.id, runId, nodeId);
+      postId = forumRuntimeAppend(forum.id, {
+        from: 'user',
+        title: approved ? 'DONE: approved' : 'FAIL: rejected',
+        body: said ?? '',
+        ...(ask ? { re: [ask.id] } : {}),
+        data: { gate: nodeId, runId, approved },
+      }).post.id;
+    } catch (err) {
+      this.logger.warn?.(`[kernel ${runId}] could not post the answer at gate '${nodeId}': ${(err as Error).message}`);
+    }
+    if (!said) return;
+    handle.steer.push({ text: said, ...(postId ? { postId } : {}) });
+    txn.emit({
+      ts: new Date().toISOString(),
+      type: 'steer',
+      node: nodeId,
+      text: said,
+      ...(postId ? { postId } : {}),
+    });
+  }
+
+  /**
+   * An agent or goal node's output, handed over on the run's forum as
+   * `DONE: <member> output` once the node has succeeded: the record the rest of
+   * the forum reads. A later node that names it in `inputs` reads the output from
+   * the run directory, not from the post. A fan-out's goal agent (a run bound to the
+   * forum under one agent name) is handed over by its fan-out, when that ends.
+   */
+  private _handover(txn: RunTxn, spec: NodeSpec, result: NodeResult): void {
+    if (txn.finished || (spec.kind !== 'agent' && spec.kind !== 'goal') || !result.output?.trim()) return;
+    const forum = runForum(txn.record);
+    if (forum.agent) return;
+    const runId = txn.guard.runId;
+    postHandover(
+      forum.id,
+      {
+        member: memberNameFor(forum, spec.forumName ?? spec.id),
+        runId,
+        node: spec.id,
+        visit: txn.record.nodes[spec.id]?.visits ?? 1,
+        // The whole output is a file of its own only past the record's preview.
+        ...(result.output.length > OUTPUT_PREVIEW_CHARS ? { path: nodeOutputPath(runId, spec.id) } : {}),
+        text: result.output,
+      },
+      this.logger,
+    );
   }
 
   /**
@@ -1793,6 +2667,8 @@ export class RunKernel extends EventEmitter {
     'subflow',
     'autoloop',
     'goal',
+    'map',
+    'swarm',
     'ultraapp_synth',
     'ultraapp_deploy',
   ];
@@ -1863,6 +2739,10 @@ export class RunKernel extends EventEmitter {
           ];
         }
         if (result.data !== undefined) node.data = result.data;
+        // Each visit's own: a revisit that produced none must not leave the last
+        // visit's answer for a router or a map to read.
+        if (result.structured !== undefined) node.structured = result.structured;
+        else delete node.structured;
         if (result.childRunId) node.childRunId = result.childRunId;
         if (typeof result.costUsd === 'number') draft.costUsd = (draft.costUsd ?? 0) + result.costUsd;
         if (result.consensusVotes?.length) {
@@ -1938,12 +2818,24 @@ export class RunKernel extends EventEmitter {
         downgrade = stale;
       }
     }
+    // A pass of a contract the agent wrote is the agent's own assessment, not a
+    // check independent of it: the run says what passed and that it does not
+    // know. A failed check of it still refutes the run.
+    let selfAssessedPass = false;
+    if (outcome === 'verified' && this._verdictSelfAssessed(txn.record)) {
+      outcome = 'unverified';
+      selfAssessedPass = true;
+      downgrade =
+        `self-assessed: evidence ${txn.record.verdict?.evidenceId ?? '(none)'} passed, but its contract was ` +
+        `written by the agent that wrote this workflow, so nothing independent of it checked the work`;
+    }
     if (downgrade) {
       const reason = downgrade;
       txn.apply(
         (draft) => {
           draft.outcome = outcome;
           draft.outcomeReason = reason;
+          if (selfAssessedPass) draft.selfAssessed = { ...draft.selfAssessed, passed: true };
         },
         [{ ts: new Date().toISOString(), type: 'log', level: 'warn', message: `[verify] ${reason}` }],
       );
@@ -1965,6 +2857,16 @@ export class RunKernel extends EventEmitter {
       return;
     }
     this._setRunState(handle, 'completed');
+  }
+
+  /** Whether the verdict in force came from a contract an agent wrote (`RunRecord.selfAssessed`). */
+  private _verdictSelfAssessed(record: RunRecord): boolean {
+    const own = record.selfAssessed;
+    const node = record.verdict?.node;
+    if (!own || !node) return false;
+    if (own.nodes?.includes(node)) return true;
+    const declared = record.spec.nodes.find((n) => n.id === node);
+    return !!own.run && declared?.kind === 'verifier' && declared.contract === 'run';
   }
 
   /**

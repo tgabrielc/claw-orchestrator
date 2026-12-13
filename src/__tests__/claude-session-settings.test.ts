@@ -38,7 +38,8 @@ function createMockProcess() {
   proc.stdin = { write: vi.fn(), end: vi.fn(), on: vi.fn() };
   proc.kill = vi.fn();
   proc.unref = vi.fn();
-  proc.pid = 4242;
+  // A pid no process can have: stopping the session signals the pid's process group on this machine.
+  proc.pid = 2_147_483_647;
   proc.exitCode = null;
   proc.killed = false;
   return proc;
@@ -184,6 +185,33 @@ describe('PersistentClaudeSession --settings / ultracode', () => {
     const argv = mockSpawn.mock.calls[0][1] as string[];
     expect(argv[argv.indexOf('--permission-mode') + 1]).toBe('plan');
     expect(argv).not.toContain('--restricted');
+  });
+
+  // Claude Code resolves `--dangerously-skip-permissions` to bypassPermissions
+  // ahead of `--permission-mode` (2.1.332), so passing both runs a read-only
+  // session with every permission bypassed.
+  it('does not bypass permissions on a read-only or plan-mode session', async () => {
+    for (const config of [{ sandboxMode: 'read-only' as const }, { permissionMode: 'plan' as const }]) {
+      mockProc = createMockProcess();
+      mockSpawn.mockReset();
+      mockSpawn.mockReturnValue(mockProc);
+      const session = new PersistentClaudeSession({
+        name: 't',
+        cwd: '/tmp',
+        dangerouslySkipPermissions: true,
+        ...config,
+      });
+      await startReady(session, mockProc);
+      const argv = mockSpawn.mock.calls[0][1] as string[];
+      expect(argv[argv.indexOf('--permission-mode') + 1]).toBe('plan');
+      expect(argv).not.toContain('--dangerously-skip-permissions');
+    }
+  });
+
+  it('passes --dangerously-skip-permissions on a session that may write', async () => {
+    const session = new PersistentClaudeSession({ name: 't', cwd: '/tmp', dangerouslySkipPermissions: true });
+    await startReady(session, mockProc);
+    expect(mockSpawn.mock.calls[0][1] as string[]).toContain('--dangerously-skip-permissions');
   });
 
   // CLI 2.1.259 added `--permission-prompts`: "host" hands a prompt to the SDK

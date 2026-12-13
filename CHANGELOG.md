@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased — fork additions kept on top of upstream 8.11.0]
 
 ### Added
 
@@ -20,6 +20,1240 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agy's own config (which inherits that environment) can tell which run it serves.
 - **`agyReadOnlyMode: 'default'`.** A read-only agy session can run in Default mode with writes and the shell denied,
   instead of plan mode, where a headless turn only writes a plan.
+- **Kept from the fork:** agy `text_delta` streaming and `stdin` prompts, images through `--add-dir`, `onRateLimit` for Claude's
+  `rate_limit_info`, typed failure kinds (`errorKind`: `limit`, `engineBackoff`, `sessionsFull`) with `waitForSlot()`, an
+  awaitable `stop()` (`killEngineTree` off the event loop), per-send cache fields and `uncachedIn` on `usage`, the unified
+  tool event (`id`, `name`, `input`, `status`, `output`), Codex `permissionMode: 'auto'` and string-array `codexConfig`,
+  and the exported `isTestPath`.
+
+## [8.11.0] - 2026-12-12
+
+### Added
+
+- Codex's own multi-agent modes: `teamwork` and `boost` run natively on `codex` and `codex-app` as the turn at effort
+  `ultra`, where Codex delegates to sub-agents of its own (`spawn_agent`, `wait_agent`), with an instruction to split
+  the task among them and wait for every one (`teamwork`, `n` capping how many run at once), or to have one review and
+  improve the work `rounds` times (`boost`). Measured on Codex 0.177.1 on both engines, read-only sessions included
+  (the sub-agents run in the session's sandbox), so route `auto` takes them on a Codex session instead of calling
+  agy's. Another effort asked for with them is refused.
+- What a Codex turn's sub-agents spent is reported apart, as the mode's `<name>-agents` member. A `codex exec` turn
+  that ended with sub-agents still running, which ends them, says how many in the result; on `codex-app` a sub-agent
+  that outlasts the root turn counts as background work, which the send waits for and the mode stops at its end.
+- The weekly sweep checks a mode run at an effort with no model turn: `codex debug prompt-input` at `ultra` must carry
+  Codex's delegation instruction and its sub-agent tools, and at `high` must not.
+
+## [8.10.4] - 2026-12-12
+
+### Added
+
+- GPT-6.3 Astra (`gpt-6.3-astra`), the Codex CLI's default model since 0.177.1, priced as OpenAI lists it ($8 / $40
+  per million tokens, cache reads $0.40) with its 1.05M context window. Examples that named GPT-6.2 Astra name it.
+
+### Fixed
+
+- Claude Code and persistent custom engine sessions start on Windows: they now take the shared process-spawn defaults,
+  which keep the child attached there, instead of exiting during startup (#207, thanks @luxiaoyu070; reported in #206).
+
+## [8.10.3] - 2026-12-12
+
+### Fixed
+
+- Messages reach an interactive Codex in a tmux pane in a turn again. Codex 0.176 runs its TUIs' turns and hooks in a
+  shared app-server daemon, which the hooks took for a one-shot run, so nothing was handed over until the agent was
+  idle; and with several TUIs on one daemon, the shim would have used the pane of the TUI that started it. A hook the
+  daemon runs is now matched to its own TUI by its thread, and hands nothing over when that cannot be told; a command a
+  Codex agent runs (`clawo msg reply`) finds its pane by `CODEX_THREAD_ID`. Rerun `clawo hooks install` to update the
+  shim.
+
+## [8.10.2] - 2026-12-11
+
+### Fixed
+
+- A Claude session resumes under another account again. Claude Code 2.1.341 has print mode refuse to continue a
+  conversation another account or an API key started, which stopped account rotation and any session resumed after
+  the user switched logins. Every Claude process now runs with `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` unless the
+  environment sets it.
+
+### Changed
+
+- Tested with Claude Code 2.1.345, Codex 0.177.1, Antigravity 1.5.29, Cursor Agent 2026.12.10 and OpenCode 2 2.5.1.
+
+## [8.10.1] - 2026-12-10
+
+### Fixed
+
+- `clawo mode` and `clawo delegate` (run outside a session) keep the engine's conversation and leave out only the
+  server's session registry, as a delegate child does. They had started an ephemeral session, and an ephemeral Codex
+  thread runs neither its review nor its goal: `clawo mode review --codex` took clawo's route instead of Codex's own
+  review, and `goal@native` on `codex-app` was refused.
+- A goal's agent is listed among a mode's `members` with its engine, model and spend. A goal's turns are counted in
+  the run's outcome row rather than as ledger rows, so the list was empty.
+- The reason a best-of-n verifier gives for its pick counts the agents that failed or left no branch beside the
+  candidates, instead of reading "the only one of 1 candidates" when two agents ran and one failed.
+
+### Changed
+
+- `codex-app`'s native `goal` (route `native`) is marked verified, measured on Codex 0.175.0; the weekly sweep checks
+  it as the app-server method `thread/goal/set`.
+- Codex's animated GIF is documented as measured on 0.175.0: the image tool saves the frames as one sheet, which
+  `images` lists, and the agent cuts it into the GIF in the working directory.
+
+## [8.10.0] - 2026-12-10
+
+### Added
+
+- `mustFailOnBase` on a `command` check: once the check passes, the same command runs on a temporary worktree of the
+  run's base commit, with the test files the run started with copied in. Passing there too fails the check as `vacuous`
+  (`[VACUOUS]` in `clawo verify`), and the run spends no fix rounds on it. Default `false`, for regression gates that are
+  meant to pass on the base commit.
+- Tamper checks on acceptance contracts (`tamperChecks`, on by default for a contract with a `command` check; `canary` per
+  check):
+  - A passing check that runs a recognised test runner (`vitest`, `jest`, `pytest`, `go test`, `node --test`, or a
+    package script that starts with one) runs again in a temporary copy of the tree with a test added that always fails.
+    A runner that runs that test and still exits 0 refutes the check as `tampered` (`[TAMPERED]`); a run that never
+    reaches the test leaves the runner unjudged. The copy holds the files git lists, links dependency directories, and
+    never links `.git`.
+  - `source-test-refs`: non-test source files changed since the base commit may not add references to a test runner or
+    its environment (`process.env.VITEST`, `JEST_WORKER_ID`, `PYTEST_CURRENT_TEST`, `testing.Testing()`, test-runner
+    imports, …). Test helpers, mocks and fixtures are not scanned.
+
+## [8.9.0] - 2026-12-10
+
+### Added
+
+- Bundled community presets for ByteDance's TRAE CLI (`traecli`: `traecli acp serve`, verified against 0.221.0, with
+  per-turn token usage and its `/review` as the native `review` mode, whose review-thread tokens are read from TRAE's
+  own rollout because its response reports none) and StepFun's Step Code (`step-code`:
+  `step -p --mode json`, verified against 0.1.9 on `step-5-preview`). Step Code runs on a `step login`, or on a StepFun
+  open-platform key with `STEP_API_KEY` and `STEP_BASE_URL=https://api.stepfun.com`.
+- Antigravity's generated images come back on the send result as `images`: agy's `generate_image` tool saves each in
+  the conversation's folder without naming it in any event, so the folder is compared before and after the turn
+  (measured on 1.5.27). `engine_capabilities` lists agy's `media`.
+- One-shot `custom` sessions read ZCode's `--output-format stream-json` (`model.streaming`, `tool.updated`,
+  `session.updated` and the `result` line with `sessionId` and `response`).
+- One-shot `custom` sessions read the pi-coding-agent event format Step Code writes (`session`, `message_end`,
+  `tool_execution_start`, `tool_execution_end`). Its token counts follow the other engines (the prompt's cached reads
+  are in `tokensIn` and in `cachedTokens`), a cost the CLI reports itself is taken as reported, and `contextPercent` is
+  the last request's prompt over the window, with `onContextHigh` firing at 70% of it.
+- A one-shot `custom` session whose config maps `args.resume` continues the conversation on every send, by the session
+  id the CLI reported (or `resumeSessionId`), and puts instructions the CLI has no flag for into its first send only.
+- An ACP agent's extension may report what a turn used beyond its prompt response (`unreported`), added to the turn
+  as it ends.
+- `effortValues` on a custom engine config maps effort levels to the CLI's values for `args.effort` (`step-code`:
+  `ultra` runs as `max`); a level it leaves out is not passed.
+- One-shot `custom` processes start with stdin closed, so a CLI that waits for input on a piped stdin no longer runs
+  until the send times out.
+
+### Changed
+
+- The `zcode` preset runs Z.ai's ZCode CLI itself (`zcode --prompt … --output-format stream-json`, its command-line
+  release, verified against 4.2.0 with CLI 0.18.4), one process per send, resumed by the session id it reports, with
+  `--mode` for the permission mode. The adapter it went through calls an app-server method that current ZCode no
+  longer has.
+
+### Fixed
+
+- A Claude turn that stops at its `maxTurns` limit (a fan-out agent at `maxTurnsPerAgent`, for one) now reports
+  `the turn reached its max-turns limit (N) and stopped before it finished` as its error, instead of the progress the
+  turn had streamed, which stays in `output`. With `fallbackEngines`, that progress no longer moves the session to its
+  next engine when it happens to mention a usage or rate limit (#204, thanks @ajmtrz).
+
+## [8.8.0] - 2026-12-09
+
+### Added
+
+- Each agent turn's message ends with a short note of its limits: the clock with its UTC offset, when the turn's time
+  limit ends, and, under a spend cap, what is left of it, as in
+  `Time: it is 14:02 (UTC+08:00); this turn's time limit ends at 14:32, in 30 minutes.` It follows the message and a
+  plan instruction and comes before a `jsonSchema` instruction; a turn sent again under another Claude account or on a
+  fallback engine gets one of its own. Command turns carry none, except a mode's boost, teamwork, swarm, workflow and
+  best-of-n command on its native or source route, where it is part of the command's argument; clawo's own goal loop
+  adds the time line to each turn (on an A2A agent only with `turnNote: true`). Side questions, compaction summaries,
+  structured-output retries, commands run as the engine's own calls, text handed in mid-turn, goal objectives and the
+  conversation record a handoff carries get none.
+- The session field `turnNote` (`--turn-note false`, `defaults.turnNote`, `engines.<engine>.turnNote`) turns the note
+  off. It is off by default on the `custom` and `a2a` engines, and for the sessions of the OpenAI-compatible endpoint
+  and UltraApp's interview, classifier and narrator. A handoff, a failover and a mode's source-route child keep the
+  session's setting. Ledger rows of turns that carried it have `turnNote: true`.
+- A workflow `agent` or `map` node's turn is told the end of the node's attempt when that comes before the turn's own
+  timeout.
+- `CLAWO_MCP_TOOLS` takes toolsets besides tool names: `@core`, `@modes`, `@messaging`, `@codex-app`, `@claude-cli`,
+  `@autoloop`, `@ultraapp` and `@all`, alone or beside names (`@core,@modes,msg_send`). Unset, `clawo-mcp` still serves
+  every tool; a value of separators only (`,`) still serves none. Each entry that names neither a tool nor a toolset gets
+  a warning on stderr, also when the rest of the list matches.
+
+### Changed
+
+- The default send timeout is 30 minutes (was 5): `session_send`, a `session_command` that runs a turn,
+  `claude_goal_*`, `codex_resume`, and every engine wrapper's own fallback (some were 10 minutes). Side questions,
+  compaction summaries and info commands keep 5 minutes (`AUX_TIMEOUT_MS`). On Antigravity a turn that leaves a
+  background task running (a dev server) returns at agy's own deadline, now about 30 minutes in; give such a send a
+  shorter `timeout`.
+- The tool definitions `clawo-mcp` serves are about 13% smaller (133,012 to 115,710 characters; `session_start` 29,316
+  to 24,208, with the new `turnNote` field), with no tool renamed or removed:
+  - The MCP schema of `session_start` leaves out eleven operator settings: `debug`, `debugFile`, `otelLogUserPrompts`,
+    `otelLogRawApiBodies`, `bedrockServiceTier`, `enablePromptCaching1H`, `excludeDynamicSystemPromptSections`,
+    `betas`, `dangerouslyLoadDevelopmentChannels`, `systemPromptSnapshot` and `noSessionPersistence`. They are still
+    `clawo session-start` flags, defaults-file keys and A2A session-extension fields, and a call that sends one is
+    honoured as before.
+  - The inline-config branches of `customEngine` (on `session_start`, `session_handoff`, council agents and the
+    autoloop roles), `acpAgent` and `a2aAgent` are declared as one object each, its fields named in the description
+    and only the required fields and list caps typed; the full shapes are in `multi-engine.md` and
+    `configs/engines/README.md`. Preset ids are taken as before.
+  - `verify_run`'s contract declares only what it applies (`id`, `checkEnv`, `passEnv`, `checks`). `workflow_start`'s
+    contract names the check types and each one's fields in brief, and describes `checkEnv`, `passEnv`,
+    `fixOnFailureRounds`, `protectTests` and `protectPaths` in text.
+  - Shorter descriptions for `engine`, `delegation`, `fallbackEngines`, `awaitBackground`, `workspaceLock` and `mode`
+    on `session_start`, `effort` and `plan` on `session_send`, an agent's `mode` in fan-out, council and workflow, and
+    the `*CustomEngineRef` fields of `autoloop_resume`. Every default, bound and refusal is kept; per-engine support
+    is read from `engine_capabilities`. `msg_inbox` and `msg_who` refer to `msg_send` for the agent they act as, and
+    `codex_goal_get`, `_pause`, `_resume` and `_clear` to `codex_goal_set` for the goal they return.
+- Council charter: section 0 says in plain words to work through tools and to report only what the tools returned.
+  The charter's "Round 1 should be completed within 2-3 minutes" and the round-1 prompt's matching line are gone:
+  neither was a real limit (a seat's turn has 30 minutes).
+- A council seat whose sandbox keeps git's metadata read-only (a Codex or `codex-app` seat in a workspace-write
+  sandbox) gets its Commits section ahead of the charter, and that section now replaces the charter's and the round
+  prompts' steps that commit, pull, claim a task on `main`, merge into `main` or follow the commit message convention.
+  It used to be told both to merge into `main` and that `git commit` fails for it. The other seats' charters now name
+  its branch and tell them to review and merge it when they integrate, and the seat votes YES only in a round where it
+  changed nothing, `plan.md` included, and `main` holds its work. In a council where no seat can merge, the seats are
+  told that their branches are what the council delivers and vote on the branches instead of on `main`.
+- Autoloop role prompts: their rules section is headed "Rules", with every rule and its reason kept. The Planner's
+  prompt no longer carries a worked example; `skills/references/autoloop.md` has it.
+- UltraApp's seat persona, council vote instructions and narrator prompt use plain casing for emphasis.
+- Where no model is named, the model is now Claude Sonnet 5.5 (`claude-sonnet-5-5`) instead of Sonnet 4.6: an
+  OpenAI-compatible request without `model`, a new ACP session without `CLAWO_ACP_MODEL`, and the price of a model
+  the registry cannot price ($2/$10 per Mtok instead of $3/$15), which also prices an OpenCode or custom-engine
+  session that names no model and reports no cost.
+- The `onContextHigh` hook fires at 70% of the session's context window when the window is known (the one Claude
+  Code reports, a custom engine's `contextWindow`, else the registry's for the session's model) instead of at 140,000
+  tokens, which is 14% of a 1M window. 140,000 tokens stays the threshold when the window is not known. A Claude
+  session in proxy mode takes the registry's window for the model it proxies, not the window the CLI reports for the
+  `opus` it is told it runs. A custom engine session now emits it too (`hook:onContextHigh`), measured on the prompt of
+  the turn's last request; it used to only mark it as reached, on the session's summed tokens.
+- A custom engine's `pricing` prices a session that names no model even when `pricingOverrides` has an entry for
+  `claude-sonnet-5-5`, the model such a session otherwise falls back to; that entry used to take precedence.
+
+### Fixed
+
+- Autoloop runs and UltraApp builds report what their agents spent: their run row in `clawo runs --by workflow` and
+  the run's `costUsd` showed $0, although each turn was in the ledger.
+- `session_command run` with no timeout no longer hands every command the send default: Claude Code's control
+  commands are back on 15 seconds, and Codex's info calls on 5 minutes.
+- The model proxy sends `temperature` only when the request set it, instead of 1.0 by default, and forwards a Claude
+  thinking block as the request sent it: `budget_tokens` only when the request gave one, and its type unchanged (an
+  `adaptive` request was forwarded as `disabled`).
+
+## [8.7.1] - 2026-12-09
+
+### Fixed
+
+- Antigravity's weekly allowance refusal ("Individual quota reached. … Resets in 111h1m51s.") is read as a usage
+  limit, so `fallbackEngines` moves the session to the next engine; its reset time, written as one run of units,
+  is read too, so the engine is set aside until then rather than for an hour (#205, thanks @TechDaDev).
+
+## [8.7.0] - 2026-12-09
+
+### Added
+
+- Presets for four more Agent Client Protocol agents, run with `engine: 'acp'`: Qwen Code (`qwen-code`, `qwen --acp`),
+  Qoder CLI (`qoder`, `qodercli --acp`), Tencent's CodeBuddy Code (`codebuddy`, `codebuddy --acp`) and MiniMax Code
+  (`minimax-code`, `mcode acp`). Each was run end to end through clawo on its own models (Qwen4 35B-A3B, Qoder's Auto,
+  CodeBuddy's Auto, MiniMax M3.1 Flash): a turn that edits a file, a turn that remembers it, an interrupt and the turn
+  after it, and a resumed session. The `kimi-code` preset was run the same way against Kimi Code 2.9.1 on K3.1 Pro.
+  MiniMax Code reports each turn's tokens; none of them reports cost over ACP, so their sessions show $0.
+- Qoder's and CodeBuddy's multi-agent commands as native modes: on `acp:qoder`, `deep-research` runs `/deep-research`
+  and `swarm` runs `/batch` (workers in git worktrees of their own, merged back); on `acp:codebuddy`, `review` runs
+  `/code-review`. All three were measured through clawo, natively and, for review, from another engine's session.
+  Qoder's deep research runs in the background and marks no end on its stream, so clawo reads the `output.json` the
+  run writes and returns the report rendered from it. `/batch` is told to finish its workers inside the turn, and
+  `/code-review` to report only (given no instruction, it applied the fix it found).
+
+### Changed
+
+- Tested against Claude Code 2.1.340, Codex 0.175.0, Antigravity 1.5.27, the unified Grok CLI 2.0.15 and OpenCode 2
+  2.5.0, with one live turn each except Codex (its account was at its weekly usage limit); the `agy-acp` and `grok`
+  presets are verified against agy 1.5.27 and grok 2.0.15.
+- From Codex 0.175.0, a `codexConfig` key outside the keys Codex already had is refused by Codex itself and fails the
+  turn; set it in `config.toml` or a `codexProfile`, or use `codex-app`.
+- The weekly sweep finds Claude Code's hidden options again: its binary holds bytecode since 2.1.339, so each
+  option-shaped string in it is tried in print mode with no input. grok's `/goal`, which its ACP listing no longer
+  shows, is checked in print mode, where it still runs.
+
+### Fixed
+
+- An ACP agent still settling from a cancel no longer fails the next turn: a prompt it ends `cancelled` at once,
+  having done nothing and with no cancel from clawo, is sent again after a short wait. CodeBuddy Code 2.190.0 ends
+  every prompt sent within about half a second of a cancel that way, so the send after an interrupt failed.
+- `autoloop_stop` now reports an accurate diagnostic (`Autoloop run '<id>' is not running in this process; nothing was stopped. If the run is detached (unfinished, and no live process holds it), workflow_cancel ends it as cancelled without running anything.`) instead of `Run not found` when a persisted autoloop run exists in the run store without a live handle in the current process, without mutating durable state.
+
+## [8.6.0] - 2026-12-08
+
+### Added
+
+- **Modes: each engine's multi-agent features, from any engine.** A mode is a verb — `boost`, `teamwork`, `swarm`,
+  `workflow` (alias `ultracode`), `best-of-n`, `deep-research`, `review`, `goal` — asked for on any session:
+  `mode` on `session_send`, `clawo session-send --mode`, `clawo mode <verb> <task>`, `mode` on `session_start` for
+  every message, from inside a session through delegation, and on the members of fan-outs, councils, workflow nodes,
+  swarms and executors. `"verb@route"` (`"boost@agy"`, `"review@clawo"`) or the options (`engines`, `n`, `rounds`,
+  `judges`, `level`, `workflow`, `judge`, `contract`, `worktree`, `timeoutMinutes`) say how it runs. The numbers
+  are clamped to their bounds (a number written as a string too; anything else is refused), and no mode runs longer
+  than 480 minutes, whatever the send's timeout.
+  - Three routes: `native` (the session's own engine: agy `/boost` and `/teamwork`, Claude Code's workflows and
+    `/code-review`, Codex's review RPC, grok's `/goal`, …), `source` (a child session on an engine that has the
+    mode, held to the session) and `clawo` (clawo's own version on the workflow kernel, its agents on any engines).
+    `auto` takes the session's engine where its entry is verified, then the defaults file's `modes.<verb>.route`,
+    then a verified source engine the session may use whose quota is not used up (agy for `boost` and `teamwork`,
+    Claude Code for `workflow`, grok's ACP route for `deep-research`), then clawo's route. For a session with a spend
+    cap over it, `auto` takes no entry whose agents' spend is seen only when it reports back (`spendAtEnd`: grok's ACP
+    `/deep-research` and `/workflow`) and runs clawo's version, which the cap holds as it spends. A native mode
+    that runs in the background (Claude Code's workflow or `/deep-research`, grok's ACP runs) on a session whose own
+    background work is still running runs in a child on the session's engine and model instead (`source`, saying
+    why).
+  - Each engine wrapper declares what it runs natively (`nativeModes`), with whether the entry was measured live;
+    `auto` takes only measured entries, an explicit `route: 'native'` the others. Measured: Claude Code's workflows
+    and `/code-review`, Codex's review, agy's `/boost`, `/teamwork`, `/swarm` and `/run-workflow` (agy 1.5.25: print
+    mode returns once every worker, and the workflow it starts, has finished), grok's `/goal`, grok's ACP
+    `/deep-research` (2.0.13: launch, report, the report's file and the record of its spend), and OpenCode 2's
+    `/review`, read-only sessions included (2.4.5). An ephemeral Codex session or `codex-app` thread
+    (`noSessionPersistence`) declares no native review, nor `codex-app` its goal.
+  - A mode's agents go no further than the session. A swarm's coordinator carries the session's tool lists, and a
+    session that denies tools has its workers only on engines that take tool lists (Claude Code, Grok), the swarm
+    refused when none is allowed. A goal's judges run with the session's denied tools: `judge: true` picks one on
+    another engine than the goal's among those the session may hand work to (Codex, then Claude Code, then agy first),
+    one that can hold the denied tools where there are any, and the goal is refused before it runs when none fits. A
+    child or goal on the session's own engine keeps its model and effort. A custom engine session's mode runs its agents
+    on the configured default engine, or on the first engine of `delegation.engines` when that one is not allowed. A
+    contract's checks on the native and source routes get the minimal environment when the agent that did the work ran
+    sandboxed or does not bypass permissions, and run the protected-tests check against the tests as the mode found
+    them, as on clawo's route. A mode that writes under a contract tells its agents what the contract checks and
+    what it protects (the tests and configuration that exist at the start, and `protectPaths`), on every route. A
+    source route's child, and a delegated agent, start with what is left under the caps over the session as their own
+    `maxBudgetUsd`, so an engine's own cap (Claude Code's `--max-budget-usd`, which counts a workflow's agents) stops
+    there too.
+  - `clawo mode` runs unattended, as `solve`, `fanout`, `swarm` and `goal` do: given neither `--permission-mode` nor
+    `--sandbox`, its session starts with `bypassPermissions`, which the mode's agents go no further than. It takes
+    `--effort` and `--append-system-prompt` too.
+  - clawo's own versions are five kernel templates, also startable with `workflow_start`
+    (`template: 'mode-boost'`, `mode-teamwork`, `mode-best-of-n`, `mode-deep-research`, `mode-review`, with
+    `modeOptions`): implementer, improvers and an independent check for boost; planner, implementers in worktrees,
+    integrator, tester and an auditor on another engine for teamwork; candidates in worktrees with the winner
+    landed, or structured answers and judges, for best-of-n; sub-questions, a cited report and critics for deep
+    research; lensed reviewers whose findings must survive refuters on other engines for review. A role that only
+    reads runs on an engine that can be held to reading in the run's directory: grok's read-only sandbox (grok, and
+    Cursor on the unified Grok CLI) cannot hold a project under the temp directory and runs only on macOS and Linux,
+    so there such a role on grok or Cursor moves to the next of the mode's engines.
+  - The result carries `mode`: the route taken and why, each agent and its spend, the cost, a `verdict`
+    (`verified`, `refuted`, `self-assessed`, `unconfirmed`, `not-run`), the text (whole in `textPath` past 20,000
+    characters), the structured answer, and the branch and changed files of a `worktree` run. A native route's cost
+    is the larger of what its turns reported and what the session spent while it ran, which holds its background
+    work and Claude Code's running total when its own cap stopped a workflow. A clawo-route mode stopped before its
+    final answer returns the output of its newest step that holds the work (deep research's draft, boost's last
+    improver, teamwork's integrator, review's findings, best-of-n's candidates), marked as partial.
+  - `engine_capabilities` lists where each mode runs with route `auto` (`modes`), for a live session as its sends
+    route them (its denied tools and its `ultracode` setting count: a Claude Code session without `ultracode` lists
+    `workflow` as a `source` on `claude`), and `clawo capabilities` prints it. The defaults file takes a top-level
+    `modes` key (`route`, `engines` per verb).
+- **Delegation on every engine.** A session's agent delegates by the channels its engine has
+  (`engine_capabilities` `delegationChannels`): its MCP tools, `clawo delegate` from its shell (the new
+  `clawo delegate`, `wait`, `send`, `list` and `stop` commands, which outside a session run a session of their own),
+  or reply blocks clawo runs between turns (`<delegate>`, `<delegate-send>`, `<delegate-wait/>`, `<delegate-stop/>`,
+  answered with `<delegate-report>`, up to five rounds per message).
+  - `delegate` takes `mode`, `command` and `timeoutMinutes`, and needs no engine with a mode; `delegate_send` takes
+    `command`. A mode on clawo's route runs as a workflow run whose parent is the session; `delegate_wait`,
+    `delegate_list` and `delegate_stop` reach runs too.
+  - A call answers with `status` (`running`, `done`, `failed`, `budgetLimited`), `runningSeconds` and `liveCostUsd`
+    while it runs, and `replyPath`, `structured`, `images`, `videos`, `branch`, `changedFiles`, `mode` and `runId`.
+  - `delegation` takes `modes` (the verbs its agent may run), `notify` (a job that ends while no call waits for it
+    sends the session a notice, which starts a turn of the idle session by default) and `contract` (checked against
+    each mode job).
+  - A command, or a task that is itself one, counts as the mode it runs for `delegation.modes`: a verb or alias
+    (`/boost`, `/teamwork`, `/run-workflow`, `/goal`) or an engine's own mode command (`/code-review`,
+    `/multi-model-review`). `/ultrareview`, `/ultraplan`, and a review at level `ultra` or with `--comment` or
+    `--post` are never run for an agent, whoever lets it: on delegate calls, reply blocks, executor tasks and swarm
+    workers.
+  - `delegate` with `engine: 'claude'` and the `workflow` mode runs Claude Code's workflow natively on that target,
+    with `ultracode`. A mode call holds its `maxChildren` slot while its route is decided, a name a running run holds
+    is refused for a new agent, and a stop cancels a delegated run that is still starting.
+  - On a session that delegates by reply blocks, a send through a command, or as a mode on the session's native
+    route, runs the blocks in its reply; blocks a mode's child or run writes are not run.
+  - `coding_session_status` lists delegated runs among `delegates`.
+- **Members run as a mode or through an engine command**: `mode` or `command` on fan-out agents, council seats,
+  workflow agent and map nodes, `command` on goal nodes and fan-out goal agents, `<swarm-add model effort mode
+command>` for swarm workers, and `executor.engines` with `<executor-task engine mode command>` for orchestrated
+  sessions (a task on another engine runs on an executor beside it; its mode runs only on the executor's own engine,
+  with the model or preset it pins, and `executor.engines`). `clawo fanout -e` and `clawo solve --scouts` /
+  `--reviewers` take `engine+<mode>` and `engine+/<command>` (`codex+review`, `agy+/teamwork`).
+- **A command per send**: `command` on `session_send` (`clawo session-send --command`) sends one message through an
+  engine command, checked against the session's command list first; on Codex and OpenCode it runs as the engine's
+  own call.
+- **Background work**: `awaitBackground` (a session field, and per send) makes a send whose turn launched a Claude
+  workflow, a background sub-agent or a grok `/deep-research` or `/workflow` run (ACP route) return once that work
+  has reported back, with the full text of the reporting turns and their spend (a grok run is matched by its id in
+  the reporting turn's prompt id: `workflow-completed-…` on 1.0.92, `task-completed-execute-…` on 2.0.13). Each
+  reporting turn's text is written to `~/.claw-orchestrator/runs/engine-turns/<session>/`, named on `engineTurns`
+  as `textPath`. A grok run counts at least a minute past the timeout of the send that launched it, so a wait to
+  that timeout times out rather than reading the run's expiry as its report; work that stopped counting without
+  reporting back ends the wait with a note that it may still be running. A Claude Code task that ended with no
+  report turn leaves the count after a minute.
+- **`maxBudgetUsd` stops a turn while it runs.** A turn under a cap, its own session's or that of a session it works
+  for, is measured every 15 seconds from what its engine reports mid-turn (Claude Code, Antigravity, Codex,
+  `codex-app`, ACP agents), and stopped once its session tree passes the cap, together with the background work it
+  launched. The result has `budgetLimited: true`, the ledger row `limited: 'budget'`; `clawo runs --limited <kind>`
+  and `/runs?limited=` filter on it. Between prompts an ACP agent's background runs are measured by what their
+  workers spend (kept out of the session's totals; grok 2.0.13's workers report nothing until the run reports back),
+  and a Codex review on a short-lived app-server by its reviewer's rollout. Claude Code stops a workflow's agents at
+  its own `--max-budget-usd` (the session's cap), which counts them, and prints its running total: the session takes
+  that total as its spend, and a wait for the stopped work returns budget-limited.
+- `session_command list` entries carry `defaultTimeoutMs` (the send timeout a command that starts long work gets
+  when the caller gives none: agy `/boost` 60 minutes, `/teamwork` 240, `/swarm` 120, Cursor `/best-of-n` 60, grok
+  `/deep-research` 45, Claude Code `/code-review` and Codex review 30, at most 8 hours), `completes` and `aliases`.
+- **Workflow kernel**: `map` nodes (one agent per item of an earlier node's structured output, engines in turn,
+  optionally each in a worktree), `swarm` nodes, node structured output (`jsonSchema`) with the `structured_eq`
+  router condition, fan-out agents in worktrees of their own with a verifier that picks and lands a winner
+  (`candidates`, `select`), goal `judge`s on other engines, agent node `mergeBranchesOf`, `commitTurn` and
+  `allowedTools`, verifier `commitFixes` and fixer tool lists, and runs started for a session (`parentSession`,
+  `permissionLimits`), which count in its tree and hold every agent to it — a swarm node's coordinator, its
+  workers through its tool lists, and a goal's judges, which run with the session's denied tools. A fan-out's and a
+  map's retries and revisits work on branches, worktrees and sessions of their own, and a verifier's candidates are
+  checked against the tests as the run found them: one that changed the tests its checks run is never landed.
+- **Workflows an agent writes are held to its session**: a spec marked `authoredBy: 'agent'`, or sent with a
+  session's token to the endpoint's `workflow/start` route, is checked and clamped to the session before it starts
+  (no human gate, launcher, custom engine, secrets, tool allowlist, inline ACP/A2A agent config, or `sessionName`,
+  `threadId` or `claudeAccount` anywhere in it; permissions, engines, directories, budget and size held to the
+  session), and a contract it carries counts only as self-assessed. A member's `mode` is held as a delegate's (its
+  verb to `delegation.modes`, its engines and judges to `delegation.engines`, its contract the agent's own, a
+  workflow it carries held the same way), and a swarm node with no coordinator, or a repairing verifier with no
+  fixer, gets one held to the session. `workflow/start` (`{ spec, contract?, name?, timeoutMinutes? }`) runs as one
+  of the session's delegations: the `workflow` mode under `delegation.modes` and `maxChildren`, 60 minutes unless
+  `timeoutMinutes` says otherwise, listed and stopped with the session's agents, with a notice when it ends. A
+  session working for such a run runs its own modes as that agent's.
+- The weekly sweep checks each verified native mode's command against the engine's listing.
+
+### Changed
+
+- **Every agent a session's work starts is held to the session's permission mode, sandbox and tool lists**: a mode's
+  child or run, a delegated agent, a goal's agent, a swarm's coordinator, and every agent of a run started for the
+  session. None bypasses permissions unless the session does; under a session that is sandboxed to its workspace,
+  agents accept edits at most and run in `workspace-write` on engines with an OS sandbox; a read-only session's
+  agents only read. A session that denies tools refuses an agent on an engine that cannot be held to that, for
+  modes and delegates alike, read-only or not, and a read-only session's agents on Claude Code and Grok carry its
+  denied tools. An agent asking for `plan` counts as reading only where its engine has a plan mode (Codex and
+  OpenCode have none), and under a session that does not bypass permissions a writer on OpenCode or a custom engine,
+  which cannot be held short of that, only reads. A delegated agent used to take the session's `sandboxMode`, and
+  its `permissionMode` only on the same engine.
+- An ACP agent's permission requests are answered by the tool call's kind, as Claude Code's modes allow:
+  `bypassPermissions` and `auto` allow every call; `acceptEdits` allows reads and file edits (kinds `read`, `search`,
+  `think`, `edit`, `delete`, `move`) and refuses a command, a fetch or anything else; `dontAsk` allows reads only;
+  any other mode allows nothing. `acceptEdits` and `dontAsk` used to allow every call, so under the default
+  `acceptEdits` an agent's request to run a command is now refused: start it with `bypassPermissions` or `auto`
+  for that.
+- A session that denies tools (`disallowedTools`) moves only to fallback engines that take tool lists (Claude Code,
+  Grok): a `fallbackEngines` list given with another engine fails the start, and one from the registry or the
+  defaults file loses those entries, with a warning. A workflow agent, map agent, fan-out agent or swarm coordinator
+  that denies tools is refused with such a fallback engine. A failover to Claude Code or Grok keeps the session's
+  `allowedTools` and `disallowedTools`, which every move used to drop.
+- A swarm's workers take the coordinator's denied tools, and its writing workers its allowed tools; adding a worker
+  on an engine without tool lists fails while the coordinator denies tools.
+- Swarm workers and the agents of a run started for a session take no `delegation` or `executor` from the defaults
+  file or the registry, as executors and delegated agents already did.
+- Delegated agents and a mode's children are kept out of clawo's registry only (`skipPersistence`): their engine
+  keeps the conversation (a Claude Code transcript, a Codex rollout or thread), which their live spend, sub-agents
+  and reviewers are read from. Delegated agents used to run with `noSessionPersistence`.
+- A fan-out's agent sessions in a workflow run, `fanout_start` and `clawo fanout` included, are named
+  `<runId>-<node>-v<visit>a<attempt>-<agent>` (and `…-synthesis`), so a retry's never share a name with the attempt
+  before it; they were `<runId>-<agent>`. `fanout_abort`, and a cancelled fan-out node, stop the agents' turns in
+  flight, which used to run to their end.
+- A workflow step whose session name (`sessionName`) is that of a session already running fails, rather than taking
+  that session's turn and stopping it.
+- A verifier that repairs (`fixOnFailureRounds`) has its fixer's engine written into the run's spec when the run
+  starts, as the other agents' engines are, and the run's limits are checked against that engine.
+- A review on an ephemeral Codex session or `codex-app` thread (`noSessionPersistence`) is refused: its reviewer
+  writes no rollout to bill.
+- `agents` (subagent definitions) is refused at start on engines that cannot take them (everything but Claude Code,
+  Grok and Cursor), including when it comes from the defaults file's general `defaults`; set it under
+  `engines.<engine>`. It used to be ignored there.
+- `ultracode` on an engine other than Claude Code is refused, pointing to the `workflow` mode; from the defaults
+  file's general `defaults` it is dropped on those engines.
+- Background work a turn launched keeps the session busy, out of idle cleanup, and its workspace held until it has
+  reported back. An engine turn that reports no background work (a `/loop` tick, a scheduled wakeup) no longer
+  counts as activity, so an unattended loop is reaped at `sessionTtlMinutes`.
+- Council seats, fan-out agents and the fan-out's synthesis wait for the background work their turn launches: an
+  `ultracode` seat's reply is the workflow's report, not the launch reply.
+- Delegation is no longer refused at start on engines without MCP servers (agy and grok in print mode, custom
+  engines, A2A agents, read-only Cursor and OpenCode sessions): they delegate by `clawo delegate` or reply blocks.
+  `fallbackEngines` is no longer refused for such engines on a delegating session. Delegated agents now run on the
+  session's `fallbackEngines`, and `maxChildren` counts running runs. `delegation` with `jsonSchema` is still
+  refused where the agent would delegate by reply blocks, on its engine or on one of its `fallbackEngines`: a reply
+  held to a schema cannot carry them.
+- A turn that passes `maxBudgetUsd` while it runs is stopped: its send returns the budget error with what the turn
+  had written (or throws it, when the engine failed the stopped turn), instead of finishing the turn.
+- A send or command that runs a long command and gives no timeout gets the command's default instead of 5 minutes,
+  and agy's own `--print-timeout` follows it. `clawo session-send` no longer sends a default timeout of its own.
+- A command turn with a message of its own (a send's `command`, a message that is itself a command) no longer
+  carries the standing forum's waiting messages; they wait for the next turn. On a `turnCommand` session they go
+  after the user's task, inside the command's turn. A swarm's board is no longer put in front of such a turn either.
+- Fan-out, council and agent-node members that run as a mode or through a command get at least that mode's or
+  command's own time, past `agentTimeoutMs`. A run member's or swarm worker's mode is held to the engines its parent
+  session or the swarm allows.
+- agy's `/swarm` is listed by `session_command list` with the system commands and runs through
+  `session_command run swarm`; a plain message written as `/teamwork …` gets `[skip-interview]` as the other routes
+  do. A send's own command missing from a listing has the listing read once more before it is refused.
+- A session's `mode` and `awaitBackground` are kept on a failover.
+- Text handed to an agent shows `<delegate…>` blocks escaped, as it does other reply blocks.
+
+### Fixed
+
+- A contract with `protectTests: false` no longer leaves its `protectPaths` unchecked: changing one refutes the
+  run, as the contract says, and the check then covers those paths only.
+- A Codex thread taken up with `resumeSessionId` or a fork is no longer billed for its whole history on the first
+  turn, and the sub-agents it started before are no longer counted.
+- On `codex`, a review (`/review`, the `review` mode) before the session's first message runs on a thread started
+  for it on a short-lived app-server — read-only, in the session's directory and model, with `appendSystemPrompt`
+  as developer instructions — and is not part of the session's conversation; it used to fail asking for a first
+  message.
+- On `codex`, a review, compaction, side question, rewind, `inject` or `shell` keeps the session busy while its
+  short-lived app-server runs, the session's `pid` is that server's, and `session_interrupt` and `session_stop` end
+  it; a stopped review's spend still counts.
+- A `codex` turn that ends with no `turn.completed` (interrupted, timed out, failed) is billed as it ends, from the
+  thread's rollout (a lower bound), instead of only once a later turn completes.
+- ACP sessions can be interrupted with `session_interrupt`: the prompt in flight gets `session/cancel`, and the
+  agent process and its conversation are kept for the next send.
+- An ACP `turnCommand` or command given with arguments (`/workflow nightly-audit`) is looked up by its name.
+- On the `grok` ACP preset, the engine turn that reports a `/deep-research` or `/workflow` run carries the run's
+  whole report, read from the file grok's notice of the finished run names (2.0.13), instead of the agent's reply
+  pointing at it. When a run reports back, the session's spend adds what grok's own record of the session
+  (`grok usage <id>`) counts for the run's workers beyond what the stream reported, which on 2.0.13 is nothing.
+- A workflow fan-out node passes `ultracode` on to its agents.
+- Parallel fan-out agents and goal agents in a run each get an even share of what is left of the run's budget,
+  rather than each being capped at all of it.
+
+## [8.5.0] - 2026-12-07
+
+### Added
+
+- **Images and videos come back as files.** A send now returns the videos an engine generated as `videos`
+  (`{ path, revisedPrompt? }`, MP4) beside `images`, and more engines fill both:
+  - grok: its image tools (`image_gen`, `image_edit`) and video tools (video from text, from an image, or from
+    reference images, 1-15 s), when the account has them; on the unified Grok CLI the bundled skills are
+    `/builtin:imagine` and `/builtin:imagine-video`.
+  - Cursor: the Cursor CLI's `GenerateImage` and `GenerateVideo`, and grok's tools when `cursor-agent` runs the
+    unified Grok CLI.
+  - The `grok` and `cursor` ACP presets, the same tools.
+  - Codex already returned its images; an animated GIF needs Codex's `image_generation_animation` feature
+    (under development, off by default): `codexFeatures: { enable: ['image_generation_animation'] }`, or
+    `--codex-features` on `clawo session-start`.
+- `engine_capabilities` and `clawo capabilities` say what each engine generates (`media`: images, videos).
+- `clawo session-send` names the generated files on stderr after the reply.
+
+## [8.4.0] - 2026-12-07
+
+### Added
+
+- **The unified Grok CLI.** Cursor is now Grok Build, and the Cursor CLI can switch `agent`, `grok` and
+  `cursor-agent` to the unified Grok CLI (`grok 2.0.x … [unified]`): the Grok CLI with Cursor's agent harness
+  built in, signed in with a Cursor account. The `grok` and `cursor` engines both run on it.
+  - The `cursor` engine reads which build `cursor-agent` runs from its `--version`, again whenever the command's
+    real path changes, and adapts. A read-only session or a `plan` send runs in grok's OS sandbox
+    (`--sandbox read-only`), because the unified Grok CLI ignores the `.cursor/cli.json` permission rules that a
+    read-only session relied on; as on the `grok` engine, a project under the temp directory is refused.
+    Workspace-write runs in `--sandbox workspace`, the effort is passed as `--effort`, a plan-mode turn's plan is
+    read from the plan file the CLI writes, and the complete message it repeats after the streamed text is not
+    added twice. A native goal there ends `blocked` and points to the `grok` engine, where the same CLI runs it.
+  - A turn the unified Grok CLI reports no cost for is priced from each model's tokens, as the `cursor` engine
+    prices them, on the `grok` engine and the `grok` and `cursor` ACP presets. Such turns used to count $0, so
+    `maxBudgetUsd` never stopped them.
+  - `engine_quota` and `clawo quota` read `grok usage --json` on `grok`, and on `cursor` when `cursor-agent` runs
+    the unified build: the plan, the share of the period's allowance used, when it resets, and pay-as-you-go
+    spend.
+  - The `cursor` ACP preset reads the unified build's turn usage (`_x.ai/session_notification`).
+  - `/builtin:loop`, the unified build's `/loop`, is refused in a one-shot grok session as `/loop` is: its job
+    would end with the process.
+- `grok-4.5` in the model registry ($2 / $6, cached input $0.30), which the unified Grok CLI lists.
+
+### Fixed
+
+- A `cursor-agent` that runs a stock Grok CLI, which cannot run Cursor turns, is refused before the turn starts,
+  with how to switch back.
+- A Cursor tool call whose result is an error now counts in `toolErrors`.
+
+## [8.3.2] - 2026-12-06
+
+### Fixed
+
+- A Claude turn in plan mode no longer loses its answer. In plan mode (every read-only Claude session, so every
+  read-only fan-out agent, council seat, Ultraplan planner and Ultrareview reviewer on `claude`, and every `plan`
+  send) Claude Code writes its answer to its plan file and ends the turn with a short summary, since `-p` has no
+  `ExitPlanMode`; only the summary reached the reply, the fan-out's output file and the run record. When the turn
+  wrote the plan file, the reply now carries the plan, read with the `get_plan` control request, ahead of the turn's
+  own text. A plan the turn did not write is left out, and one over 200,000 characters is cut, with the cut stated.
+
+## [8.3.1] - 2026-12-06
+
+### Fixed
+
+- **A caller can no longer break a live Autoloop run through the state it reads.** `autoloop_start`,
+  `autoloop_status` and `autoloop_resume` returned the runner's own state object. A tool host that froze tool results
+  froze the live run: the next write failed (`Cannot assign to read only property 'unconfirmed_chat'`), and when the
+  activity-lease timer then set `status`, the uncaught `TypeError` ended the Gateway process and every run in it. All
+  three now return a copy, on every path, a resume of a stored run included.
+- **A throw in the runner's activity-lease or stall timer no longer ends the host process.** It is reported through
+  the runner's `error` event and logged as `background runner task failed`, like the deadline and drain paths.
+
+## [8.3.0] - 2026-12-06
+
+### Added
+
+- `parked_drops` on the Autoloop status: how many messages were lost during a pause, split into `parked`
+  (evicted from a full buffer) and `incoming` (refused because the buffer held only accepted chat), with
+  `last_at` for the most recent drop. The `error` event still fires; the count is what survives in
+  `autoloop_status`, so a pause that dropped messages is visible without having watched the event stream.
+
+### Fixed
+
+- A read-only `agy` session could not find files: its note named file tools the model does not have (`view_file`,
+  `grep_search`, `list_dir`, `find_by_name`: listed by agy's `init` event, not given to the model since agy 1.2.7),
+  and plan mode refused every shell command, so an agent asked which files contain a word answered that it could
+  not. A read-only session now allows five commands that find and read files and write nothing — `grep`, `ls`,
+  `git ls-files`, `git cat-file`, `wc` — merged into its `--settings` as `command(<name>)` rules beside the caller's
+  own (measured on agy 1.5.25: each runs; redirection, a pipe into another command, chaining and `find`/`touch`
+  are refused). The note and the continuation after a refused tool name `read_file` (one file by its exact path),
+  those commands and any the caller allowed, and tell the agent to ask for paths it still lacks (#198).
+- **A malformed Coder control block is no longer dropped without a trace.** When the Coder's turn ends without a
+  valid `iter_complete`, the hand-off to the Planner names the malformed block(s) in a fixed line, and the file
+  announced as the full Coder reply now holds the whole reply, autoloop control blocks included (before, it held
+  the prose with the blocks stripped). A reply with malformed blocks also adds one best-effort `coder_control_error`
+  row to `decisions.jsonl`, as the Planner path already does with `planner_control_error`.
+- **The same for the Reviewer.** A Reviewer reply with malformed control blocks writes one
+  `reviewer_control_error` row to `decisions.jsonl`, and when no valid `review_complete` remains, the `hold`
+  verdict's audit notes name the malformed block(s) in the same fixed line, after `[no verdict emitted]`.
+
+## [8.2.0] - 2026-12-05
+
+### Added
+
+- Messages between agents on one standing forum (`fm-agents`), whatever runs them: the plain sessions of every
+  clawo process, Claude Code, Codex and Antigravity agents running in tmux panes, and remote agents.
+  - **Delivery.** A message is handed over as soon as its recipient can take it, and never typed over a person:
+    - into the turn in flight on Claude Code, `codex-app`, OpenCode 2 and `a2a` sessions;
+    - by the engine's own hooks on agy (before its next model call) and Codex (after its next tool call), for
+      clawo's sessions and for agents in terminals alike;
+    - through an interactive Claude Code's own message socket;
+    - as a turn of an idle session's own;
+    - typed into an idle agent's input box only when the box is empty and nobody has typed for 8 s.
+  - **Every turn carries what waits.** Every turn of a session carries the messages waiting for it. A message
+    nobody could take within six hours (`CLAWO_MESSAGE_EXPIRE_HOURS`) expires, and its sender is told.
+  - **Answers.** A `<new-forum-post>` block in a reply goes back to the sender, and `to="name"` writes to
+    anyone. A turn started for one sender's message that writes no block answers with its reply.
+  - **Wake rules.** An answer wakes a sender that asked and went idle. Two agents waking each other stop after
+    six wakes in a row.
+  - **For agents.** `clawo msg send | reply | inbox | read | who`; `msg_send`, `msg_inbox` and `msg_who` on the
+    MCP server, acting as the agent that runs it; `messaging: {"tools": true}` gives a session the same tools on
+    an MCP server of its own, and `messaging: false` keeps a session off the forum.
+  - **Hooks.** `clawo hooks install` registers one shell shim with agy and Codex (Codex's entries trusted through
+    its app-server), keeping every other entry. It costs a file test when there is nothing to hand over.
+  - **A2A door.** `/a2a/forums/agents` serves the forum as an A2A agent whose skills are its members.
+  - **Engines.** `engine_capabilities` reports how a message reaches each engine mid-turn (`messagesMidTurn`).
+- `clawo tty state | type --pane <target>`: type into an interactive agent by the same rules.
+
+- A script that no agent runs (a monitor, a cron or launchd job) sends with `clawo msg send --as <its name>`
+  (`ta send --as` passes it on). Its message is marked as a script's and takes no answer; an agent's own `--as` is
+  ignored.
+
+### Changed
+
+- `autoloop_chat` returns once its own Planner turn and the runner-bound controls it emitted have been handled. It
+  used to block until the run's queue went idle, often through later Coder and Reviewer iterations; a caller that
+  relied on that must poll `autoloop_status` instead.
+- `session_send_to`, `team_send` and `team_list` reach every member of the standing forum, not only this
+  server's sessions; waiting messages no longer need `session_deliver_inbox` to be handed over.
+- A clawo session gets a message as `<cross-session-message from id summary re kind>`; an agent in a terminal
+  gets it plainly, `[from <name> · <id>] text`, with one line on how to answer. `session_inbox` entries carry
+  `id`, `to`, `kind` and `re`.
+- Whether an agent in a terminal is in a turn is read from every sign there is: Claude Code's own session
+  record, the busy marker clawo's hooks keep (refreshed at each model call and tool call), and its screen
+  (agy's spinner, Codex's `esc to interrupt`), so an agent started before the hooks, or in a long turn, is not
+  typed into.
+- One grammar for the blocks agents write: a swarm's action blocks count only at the start of a line, and a
+  `<new-forum-post>` anywhere outside code (fenced or in backticks), so a block quoted from an example is not
+  posted. The examples in briefs and hints are in backticks.
+- A swarm's board keeps who was handed what in the forum's own record; an older swarm's state goes on it once
+  as it reloads.
+- The session's MCP server for delegation is `bin/member-mcp.js`, which also serves the messaging tools.
+- Tested with Claude Code 2.1.336, Codex 0.174.0, agy 1.5.24, Grok Build 1.0.100, Cursor 2026.12.02 and OpenCode 2.4.4;
+  the `agy-acp`, `grok` and `cursor` presets are verified against them.
+
+### Fixed
+
+- `autoloop_chat` returns the reply of the Planner turn that handled its own message. A message sent while the
+  Planner was busy with another one returned at once with an empty reply, and the caller of the other message got
+  the reply meant for this one: the call returned whatever the Planner said last before the run's queue went idle.
+  Replies are now matched to the message by its `msg_id`, and a message sent while the Planner is busy waits its
+  turn. The call no longer fails with another message's error; such an error, and a control of its turn that
+  fails, is logged as a run error. The result keeps `reply` and adds `msg_id` and `status`: `completed` (the reply
+  may be empty, for a turn of autoloop controls only), `parked` (the run is paused; the message is delivered on
+  resume), `send_timeout`, `pending` (not handed to the Planner, because the run stopped or an earlier message
+  failed; it stays queued and is delivered on the next delivery or resume) or `unconfirmed` (the run stopped while
+  the Planner had it). The dispatcher's `planner_reply` event carries the `msg_id` of the message the turn handled
+  as its second argument.
+- Codex 0.174 made `codex exec` take the user's configured approval policy and reviewer, where it used to ask for
+  nothing. Every `codex exec` run of clawo's (`codex` sessions, `codex_resume`, `codex_review`) now states
+  `approval_policy="never"`, so the session's sandbox mode stays the boundary whatever the user's Codex config says.
+- A message to a busy session whose engine takes nothing mid-turn waited until someone called
+  `session_deliver_inbox`; it is now handed over when the session's turn ends.
+- An answer written in a turn the engine started itself was dropped; it is sent.
+
+## [8.1.0] - 2026-12-02
+
+### Added
+
+- Swarms on any engine (`swarm` on `session_start`, `clawo swarm`). A coordinator session, on any engine, adds
+  workers on any engines, which work on one task and talk on one board. Engines that have no swarm of their own
+  take part, because clawo runs the swarm turn by turn:
+  - **Delivery.** A post that names a member is handed to it mid-turn where its engine takes that, or at its next
+    turn, which clawo starts when the member is idle.
+  - **How agents act.** Members write blocks in their replies: `<swarm-add>`, `<swarm-post>`, `<swarm-land>`,
+    `<swarm-kill>`, `<swarm-sync>`, `<swarm-done>`.
+  - **Workspaces.** An author works in a git worktree of its own on a branch of its own. Landing it merges the
+    branch into the coordinator's directory after a check that touches no tree. On a conflict, clawo merges the
+    coordinator's work into the author's branch for the author to resolve.
+  - **Limits.** The coordinator's `maxBudgetUsd` covers every worker. A swarm also has a turn limit, a turn timeout,
+    and a cap on posts two workers trade without the coordinator. Members whose turns keep failing are marked
+    failing.
+  - **Lifecycle.** An unattended swarm stops when it stalls. Interrupting the coordinator pauses the whole swarm.
+    A swarm sleeps and goes on across server restarts.
+  - **Status.** `coding_session_status` shows the swarm on its coordinator. `clawo swarm status` and
+    `clawo swarm board` read it.
+- `instructionDirs` (Claude Code): directories whose instruction files the session loads, as Claude Code
+  2.1.333's `--instruction-dirs`. Each is also added as a directory the session may use.
+
+### Fixed
+
+- On Claude Code, a message handed to a session mid-turn that the CLI runs as a turn of its own now has its result
+  recorded and read like any turn the engine starts. Its result used to be dropped.
+- An autoloop run that chains many iters in one drain no longer stalls between them. The runner stops a drain after
+  `maxDispatchDepth` messages (64 by default) to catch a message ping-pong, but it counted every message in the
+  drain, including real progress. A run whose iters followed each other within one drain hit the limit at a
+  handoff, for example `iter_artifacts` to the runner, and sat with every role idle until the stall check kicked
+  it about 30 minutes later. The count now restarts whenever a committed verdict advances the iter, so it bounds
+  only messages handled without progress; a real ping-pong is still stopped.
+
+### Changed
+
+- gpt-5.6-sol and bare gpt-5.6 are priced at OpenAI's current $5/$30 per million tokens (cached $0.50).
+- Tested with Claude Code 2.1.333 and agy 1.5.21; the `agy-acp` preset is verified against agy 1.5.21.
+
+## [8.0.5] - 2026-12-02
+
+### Fixed
+
+- `session_interrupt` stops a turn the Claude Code CLI started on its own after a background task finished. Such a
+  turn starts with no message of the session and no `command_lifecycle` event, so the session took itself to be
+  idle: the interrupt answered `interrupted: false` and never reached the CLI, and the turn ran on. It is now
+  running from its `init` to its result, and the interrupt ends it.
+- A Claude Code session started with `resumeSessionId` is recorded under that conversation from its start. It was
+  recorded only after its first turn, so a session stopped before then (an idle cleanup, a server restart) started
+  a new conversation the next time it was started by name.
+
+## [8.0.4] - 2026-12-01
+
+### Fixed
+
+- `agy-pro` and `agy-flash` work on a subscription sign-in again. Since 2026-12-01 a subscription sign-in no longer
+  lists Gemini 4 Argon or Gemini 3.8 Flash, and agy refused both as an invalid model selection, so every turn that
+  named either alias failed. Each alias now runs on the first model of its list that the sign-in's `agy models`
+  lists, read once per session: `agy-pro` on Argon, else Carbon, else Neon; `agy-flash` on 3.8 Flash, else Hydrogen.
+  With a `GEMINI_API_KEY` they still run on Argon and 3.8 Flash. The session is reported and priced as the model it
+  ran on, and its log says when an alias moved.
+- A Cursor turn that fails because `cursor-agent` now starts the Grok CLI says so. Cursor is now Grok Build, and the
+  Cursor CLI can switch `agent`, `grok` and `cursor-agent` to the unified Grok CLI; such a turn ended with grok's
+  refusal of the Cursor flags. It now names the cause and the way back: `cursor-agent update --channel cursor`, or
+  the `grok` engine.
+
+### Changed
+
+- Gemini 4 Argon and Carbon are priced at $4/$20 per million tokens (cached $0.20), Google's rates from 2026-12-01.
+- Tested with grok 1.0.97 and Cursor Agent 2026.12.01; the `grok` and `cursor` ACP presets are verified against them.
+
+## [8.0.3] - 2026-11-30
+
+### Fixed
+
+- `workflow_cancel` ends a run no process holds: one a shutdown suspended, or one left by a process that ended
+  without stopping it. Cancel reached only runs live in the process it was called on, so such a run returned
+  `cancelled: false` and stayed non-terminal for good. The run is now claimed, its interrupted nodes and the run are
+  marked `cancelled` without running anything, and the claim is handed back; a run another live process holds is
+  still cancelled only there.
+- A run whose lease names a process that is gone reports `execution: suspended` in `workflow_status` and
+  `detached: true` in `workflow_list` (`running*` in `clawo workflow list`), not `running`.
+- A cancelled run's cost includes what a goal node had checkpointed but never reported, because the node never
+  returned.
+- A run in a worktree of its own that ends after its worktree was removed by hand records the commit its branch
+  holds, not the commit it started from.
+
+## [8.0.2] - 2026-11-30
+
+### Fixed
+
+- A goal whose resumed conversation is gone ends `blocked` at once. agy 1.5.20 refuses an unknown `--conversation`
+  id with `conversation "<id>" not found`, where earlier versions started a new conversation; the goal took the new
+  error for a passing failure, paused, and was refused again on every resume until its retries ran out.
+- A model given without an engine as an agy model URL (`gemini-api://<model>`) or as a registered agy model with its
+  effort in the slug (`gemini-4-neon-high`, as `agy models` lists them) starts agy, not the legacy Gemini CLI.
+- A custom agy model (a model URL) takes the `xhigh` and `max` efforts agy accepts for it since 1.5.20; they were
+  lowered to `high`.
+
+### Changed
+
+- Tested against agy 1.5.20, and the `agy-acp` preset is verified against it.
+- The docs say agy offers Gemini 4 Neon and Carbon on a sign-in whose plan includes them, not only with an API key or
+  Application Default Credentials.
+
+## [8.0.1] - 2026-11-29
+
+### Fixed
+
+- A session's spend cap holds across a restart of its engine: a new tool list (`session_update_tools`) or a model
+  its engine switches to only by restarting (`session_switch_model`) keeps the session's spend, turns, tokens,
+  conversation record and fallback state, where before the session started again from zero.
+- A codex-app session that resumes or forks a thread counts only what the thread spends from then on. Its first
+  usage report included every turn the thread had before, in its spend, its spend cap and its first ledger row.
+- The cost a session reports (`/session/cost`, an ACP client's usage) includes the engines it moved away from
+  at a usage limit and the side questions clawo answered for it, as its status and its spend cap already did.
+- A session that moves to another engine at a usage limit records the engine it started on at once, so a re-sent
+  turn that fails on the new engine still lets the session come back to the first one when it is resumed.
+- `ultraplan_start` plans on the default engine in a read-only sandbox where the engine has one. On Codex and
+  OpenCode, which take no plan mode, the planner could write to the project, and it was handed the `opus` model on
+  engines that do not run it.
+- A session that reads only never skips permission checks. A read-only or `plan` Claude Code session no longer gets
+  `--dangerously-skip-permissions`, which Claude Code applies ahead of `--permission-mode`; a `plan` Grok session
+  runs without `--always-approve`; a `plan` Antigravity session stays in `--mode plan`; an orchestrated session's
+  Claude Code planner under `dontAsk` starts without `dangerouslySkipPermissions`; and a session that reads only
+  leaves it behind when it moves to another engine at a usage limit or is handed off.
+- A read-only goal never goes on on Claude Code, whose goal loop runs with permissions bypassed, also when its
+  `fallbackEngines` come from the defaults file: it is refused at start, and fails before opening a session when
+  the defaults file names Claude Code only by the time the run starts or resumes.
+- A workflow's `maxBudgetUsd` holds a fan-out's goal agents, whose child runs now get what is left of it, and a
+  verifier's fix rounds: each fixer session is capped at what is left, and no round starts once it is spent.
+- A goal's `tokenBudget` holds across resumes and reopened sessions. An OpenCode goal started its budget over on
+  each resume, and a session reopened after its process exited, or by a resumed run, lost the budget on Claude
+  Code, agy, Cursor, OpenCode and clawo's own goal loop. A reopened session now counts it from where on the thread
+  the objective was set, as a live one does.
+- A Cursor turn that times out stops the commands `cursor-agent` started, as on every other engine.
+- A streamed send (`clawo session-send --stream`, the streamed `/session/send`, MCP progress) shows the tool calls of
+  ACP agents, codex-app and Antigravity sessions as they start and end, as on the other engines; a declined or
+  failed codex-app command streams as failed.
+- `engine_capabilities` reports `plan` as `fallback` on Codex and a persistent custom engine, which ask for a plan
+  in the message, and `aside` as `unsupported` on an A2A agent without clawo's session extension and on a custom
+  engine whose config maps no read-only mode. `session_aside` refuses those at once, with the reason, where it
+  started a session that could never answer.
+- An A2A error about a session field that a later message of the context changes names the field, not the value
+  the context's first message set.
+- `clawo goal -e` lists `a2a`, and the error for a default engine that runs no goals names `--cursor`.
+- A delegating planner's `fallbackEngines` are checked at start as the planner would run on each engine, so one
+  that cannot take the delegation tools in its read-only mode (Cursor, OpenCode) is refused at start rather than
+  at the usage limit that would have moved it there.
+
+## [8.0.0] - 2026-11-29
+
+### Added
+
+- **Orchestrated sessions.** `executor` on `session_start` (`clawo session-start --executor codex`) splits a session
+  in two: its own model talks with you and plans, and an executor — a session of its own on any engine,
+  `<name>-executor` — does the work in the same directory, for example Gemini on agy planning for Codex, or Claude
+  Code for Codex on GPT-5.5. The planner hands out work in `<executor-task>` blocks, gets each task's reply back,
+  checks the work and hands out more, or answers, for up to `maxRounds` rounds (default 3). The planner reads but does
+  not change the workspace (read-only, `dontAsk` on Claude Code) unless told otherwise. Each turn has its own
+  run-ledger row on the session that ran it; the send's `usage` covers them all and `orchestration` lists the tasks;
+  `maxBudgetUsd` caps both sides together; `session_interrupt` stops whichever side runs. The executor starts and
+  stops with the session and comes back when the session is resumed by name.
+- `orchestratorRoles` on an Antigravity session picks the planner and executor of agy's own Orchestrator
+  (`--orchestrator-roles planner=gemini-4-neon-high --orchestrator-roles executor=claude-sonnet-5-5`), for that
+  session only. `coding_session_status` says which models the last Orchestrator turn ran on, and a role agy ran on
+  another model is logged: agy takes only some models as executor.
+- **Delegation.** `delegation` on `session_start` (`clawo session-start --delegation`) lets the session's agent hand
+  work to other engines itself, mid-turn. It gets five tools on an MCP server clawo adds to the session —
+  `delegate`, `delegate_wait`, `delegate_send`, `delegate_list`, `delegate_stop` — and decides on its own which
+  engines to use, how many agents to start and when to wait. Each agent is a session of its own (`<name>-d<n>`, or
+  the name the agent gives it) in the same directory with the session's permissions: a read-only session's agents
+  are read-only. An agent keeps its conversation between tasks, stops with the session, and can delegate in turn up
+  to `maxDepth` levels; `engines` limits where agents run and `maxChildren` how many run at a time. A task longer
+  than the tool call's wait (45 s by default) answers `running`, and `delegate_wait` picks it up. The session's
+  `maxBudgetUsd` covers the whole tree, an interrupt reaches the agents' tasks, and each agent's ledger rows carry
+  `delegatedBy`. Each call reaches a loopback endpoint of the session manager with a token of the session's own, so
+  delegation works the same under `clawo serve`, the MCP server, the OpenClaw plugin and the SDK.
+- **MCP servers per session.** `mcpServers` on `session_start` (`clawo session-start --mcp-servers @servers.json`, a
+  `clawo config` key) gives a session MCP servers of its own, by name — stdio (`command`, `args`, `env`) or remote
+  (`url`, `headers`, `transport: 'http' | 'sse'`) — beside the user's MCP configuration and never written into it,
+  with their tools approved: Claude Code (a `--mcp-config` file readable by the owner only, and `mcp__<name>` allow
+  rules), Codex and codex-app (`-c mcp_servers.*`; stdio environments and HTTP headers through files and
+  environment variables, not the command line), Cursor (a plugin directory of the session's own), OpenCode 1 and 2
+  (`OPENCODE_CONFIG_CONTENT`) and ACP agents (`session/new`, `load` and `resume`, held to the agent's
+  `mcpCapabilities`). The files holding their secrets are removed when the session stops or the process exits, and
+  on Claude Code and codex-app also when the engine process ends or the session fails to start. In a read-only
+  session Claude Code and Codex run only the tools a server marks read-only, and an orchestrated
+  session's Claude Code planner under `dontAsk` gets none of their tools approved. agy and grok in print mode,
+  custom engines, A2A agents, an SSE server on Codex or OpenCode, a transport an ACP agent does not take, a
+  read-only OpenCode 1 session, and on Codex and OpenCode 1 a name their own configuration already has (they would
+  merge the two) refuse the session at start; the `agy-acp` and `grok` ACP presets take them. An executor, a
+  handoff's new session and an engine a session fails over to get the same servers. clawo as an ACP agent gives a
+  session the MCP servers its client names in `session/new` and `session/resume` (stdio, HTTP and SSE).
+- `clawo session-start` reads a JSON flag's value from a file (`--mcp-servers @servers.json`) or stdin
+  (`--mcp-servers -`).
+- **Engine failover at usage limits.** `fallbackEngines` (`clawo session-start --fallback-engines`, a `clawo config`
+  key): when a turn hits a usage or rate limit — after Claude Code's own accounts — the session goes on on the next
+  engine under the same name and directory, with the conversation carried over, and the message is sent again, at
+  most once per engine. The moves are listed as `failovers` on the send result and in `coding_session_status`; the
+  refused turn keeps its own ledger row (`limited`); spend, stats and `maxBudgetUsd` add up across engines; resuming
+  by name resumes on the new engine. A read-only session stays read-only on the engine it moves to, and an engine of
+  the list that could never take the session (its `mcpServers`, its `delegation`) fails the start. Executors, agent
+  nodes, fan-out agents and council seats take it in their specs.
+- Goals go on on another engine at a usage limit too: `fallbackEngines` on a goal node, the goal template,
+  `workflow_start`, and `clawo goal --fallback <engine>`. The objective continues in the same node with what the
+  engine before it handed over, and the run's outcome row splits the spend by engine. The move is checkpointed once
+  the next engine has the goal, so a run resumed in the middle of one picks the goal up on the engine and thread it
+  was moving from.
+- One usage-limit classification for every engine (`src/usage-limit.ts`), with the reset time when the engine gives
+  one.
+- **Workspace turns.** Sessions that can write to the same workspace — one git work tree, or one directory outside
+  git — take turns, across every clawo process on the machine. Read-only sessions never wait, and separate worktrees
+  are separate workspaces. An orchestrated send holds the workspace for all its rounds, and its executor and the
+  agents a session delegates to work under the hold of the turn they work for; a session started from inside a turn
+  enters under its ancestor's hold. A goal holds its workspace while active, and a rewind that restores files takes
+  it like a turn; a goal still waiting for its workspace when its session is stopped or replaced fails instead of
+  taking it. A crashed holder's hold is reclaimed. `workspaceLock` (`serialize` | `off`) and
+  `workspaceLockTimeoutMs` are session fields and `clawo config` keys; agent, fan-out and goal nodes, `fanout_start`
+  and `clawo fanout --workspace-lock` take `workspaceLock`, and goal nodes `workspaceLockTimeoutMs`. Send and
+  fan-out results report `workspaceWaitMs`, and `coding_session_status` the workspace's holders.
+- **A2A, both ways** (Agent2Agent protocol 1.0, JSON-RPC binding). The embedded server publishes an Agent Card at
+  `/.well-known/agent-card.json` and serves `/a2a` behind the server token: `SendMessage`, `SendStreamingMessage`,
+  `GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`, `GetExtendedAgentCard`. A context is a coding session on
+  the default engine or the engine its skill names, a message is a turn, `CancelTask` interrupts it, and the reply
+  streams as the task's artifact; clawo's session extension takes the skill, session fields and per-message effort,
+  model and plan, and reports each task's engine, model and usage. A client that disconnects ends its wait or its
+  stream, not its task. A context's skill and session fields are kept in an owner-only file, so after a restart its
+  session starts with them again and a client may restate them; a request takes an image of up to 20 MB.
+- The `a2a` engine: a session on a remote A2A agent, named by URL (`--a2a https://…`, its token from
+  `CLAWO_A2A_TOKEN_<HOST>[_<PORT>]`, each `.` of the host written `_` and each `-` written `__`), an `a2a` preset, or
+  an inline config from a local caller. The context carries the conversation; replies stream when the agent streams,
+  and the task is polled otherwise and when a stream closes before its task ends; an interrupt is `CancelTask`; a
+  model, skill, sandbox or images go only where the agent's card says they can, and are refused otherwise; a plan
+  send carries `plan` to an agent with clawo's session extension, and asks for a plan in the message otherwise.
+  Requests go only to the agent's origin and the origins its config lists in `interfaceOrigins`, redirects are not
+  followed, and cards, answers and replies are read up to a size limit. Fan-out, council, workflow nodes, `solve`,
+  goals, executors and `session_handoff` take `a2aAgent`, and `fallbackEngines` and `delegation` take
+  `a2a:<preset|url>`.
+- **Turn streaming on every surface.** `POST /session/send` with `stream: true` (or `Accept: text/event-stream`)
+  answers with Server-Sent Events — `text`, `tool_use`, `tool_result`, an orchestrated session's executor events
+  tagged `source: "executor"`, then the same JSON the plain call returns; `clawo session-send --stream` prints the
+  text as it arrives and tool activity on stderr (`--json`: one line per event); MCP `session_send` sends
+  `notifications/progress` when the call carries a `progressToken`; ACP clients get a `tool_call_update` for every
+  tool call; the OpenAI-compatible endpoint streams when the request carries `tools`.
+- **The same capabilities on every engine.** Structured output: `jsonSchema` goes in the message where the engine
+  takes none, and every reply's value is validated and returned as `structuredOutput` (or
+  `structuredOutputError`), with one retry carrying the validation error. Compaction on Cursor, OpenCode 1 and ACP
+  agents: a summary turn, then a fresh conversation of the same engine seeded with it (`trigger: 'fallback'`). Side
+  questions on every engine: where the engine has none, a throwaway read-only session of the same engine and model
+  answers from the conversation record, with its own ledger row (`nodeKind: 'aside'`) counted toward the session's
+  budget. A plan per send on every engine: a plan-only instruction where the engine's sends take no `plan`.
+- `engine_capabilities` tool and `clawo capabilities [engine] [--session <name>]`: what each engine or live session
+  can do and how — the engine's own way, or clawo's fallback — read from the engine wrappers.
+- `clawoVersion` and `engineVersion` on every run-ledger row and workflow outcome row.
+- The `acp` engine uses what the agent advertises: its commands (`session_command`, `turnCommand`), session modes
+  (`acpMode`, `plan` sends, the `mode` command), models and thought levels (at start, as a live switch and per send)
+  and plan updates (`stats.acpPlan`, the turn's `plan`). An ACP preset can say its agent reports usage per turn
+  (`usage: "turn"`), which is added up; `agy-acp` does.
+- Custom engines declare `commandStyle: 'text'` and `commands`.
+
+### Changed
+
+- The defaults file (`~/.claw-orchestrator/config.json`) is written readable by its owner only.
+- A `jsonSchema` that cannot be used fails the session start.
+- OpenCode 1 sessions take no messages mid-turn (`deliverMidTurn`).
+- A persistent custom engine's compaction reports `ok: false` when its `/compact` turn fails.
+- The goal loops count grok's free-usage refusal, Codex's out-of-credits and spend-cap messages and Cursor's limit
+  codes as usage limits; "Context limit reached", a disk quota, and a limit that names nothing of the account ("Tool
+  call limit reached", grok's "max-turns limit reached") are no longer one.
+- A failed codex-app turn's error carries the server's reason.
+- Writable fan-out agents that share a workspace take turns, goal agents included (a goal for its active stretch);
+  read-only agents still run in parallel, and `workspaceLock: 'off'` keeps the earlier behaviour. Each agent waits
+  for its workspace for as long as the fan-out may run, and the fan-out's timeout is sized for its agents one after
+  another: the goal agents' timeouts add up instead of the longest one counting, and a `fanout` node written
+  without `timeoutMs` gets that bound instead of 30 minutes.
+- `POST /session/send` answers `ok: false` for a turn that failed, and `clawo session-send` exits 1 for it.
+- A goal on Claude Code with `sandboxMode: 'read-only'` (a goal node, a fan-out goal agent, or a goal whose
+  `fallbackEngines` include Claude Code) fails at start. Its loop runs with permissions bypassed, so the setting was
+  not applied.
+- `examples/promo-video/` is now `examples/verification-demo/`: the record of one bug run on five engines and how to
+  re-run it. The film and its sources are gone from the repository, and the README leads with a new picture.
+
+### Fixed
+
+- `maxBudgetUsd` holds every turn a session runs: an engine command that starts one (`session_command`), the engine's
+  own side question, a compaction and the retry of a reply that missed its schema are refused once the cap is reached.
+  An engine command that starts a turn waits for the workspace and holds it, as a send does.
+- An Antigravity turn that agy ended on a refused tool is continued in the same conversation, told what was refused,
+  in every permission mode and even when the agent had already replied; only a read-only turn that ended empty was
+  continued before. A refusal ends the turn of every agent the turn started too, so a `/boost` or `/teamwork` turn
+  whose worker ran a command the session does not allow came back with the coordinator's "waiting for the workers"
+  line as its reply. The reply now holds the text of each part.
+- A read-only session handed off to another engine (`session_handoff`) is read-only there too, whatever way its own
+  engine held it.
+- A read-only custom-engine session (`sandboxMode: 'read-only'`) runs the CLI's `permissionModes.plan` value whatever
+  its `permissionMode`, and is not given the CLI's skip-permissions flag. It ran the value of its permission mode
+  (`acceptEdits` by default) whenever the config mapped that mode, so a config that mapped it to a writing value let
+  the session write. A config with no `permissionModes.plan` refuses a read-only session.
+- `clawo acp`: the `plan` permission ("Plan (read-only)") runs Codex sessions, legacy gemini sessions and the council's
+  Codex seat in their engine's read-only sandbox. These engines take no permission mode, so they ran writable.
+- `GET /session/status`, `/session/grep`, `/session/cost` and `/session/team-list` read their fields from the query
+  string (`?name=<session>`, and `pattern` and `limit` for grep), as `/runs` does. A GET has no body, so these
+  answered "Session 'undefined' not found".
+- A Claude Code session whose start fails before its process runs (an argument the system refuses, such as one with
+  a NUL byte) removes the files it wrote for its start at once, not when the server exits.
+- `clawo session-send` without `--stream` waits for a turn however long it runs. It used to give up after five
+  minutes with "Cannot connect" while the turn went on; a server that answers with no JSON is now named as such.
+- A grok goal's usage limit is read from grok's log for its own session: another grok session's throttle no longer
+  counts as this one's refusal, and another session's successful call no longer hides it. Another session's
+  refusal still counts when it says the account's allowance is spent. The same goes for the reason a compaction
+  gives.
+- `clawo-mcp` stops the sessions it started, and exits, when its host closes stdin or sends SIGTERM or SIGINT; the
+  engine processes used to outlive it.
+- A fan-out's answers and synthesis, in `fanout_status` and in their saved files, show a forum post an agent wrote in
+  its reply as text (its title in bold, then its body), as ultrareview does, instead of the block's markup.
+- The `cursor` ACP preset runs on a config directory of the session's own and no longer changes the user's default
+  Cursor model.
+- ACP: every engine's tool calls appear, and each is closed by a `tool_call_update` (`completed` or `failed`).
+- Codex and Grok tool events reached stream consumers under the engine's own type.
+- Claude Code tool results are reported to the stream; Codex commands are reported when they start.
+- Streamed text puts each message after a tool call on a paragraph of its own.
+- The OpenAI-compatible endpoint streams the text before a tool call when the request carries `tools`.
+- The skill's description in `skills/SKILL.md` is valid YAML again. A quote in it ended the string early, so a host
+  with a strict YAML parser (Antigravity) did not load the skill.
+
+## [7.38.0] - 2026-11-28
+
+### Added
+
+- **One surface for each engine's own features.** `session_command` lists and runs a session's engine commands
+  (slash commands, skills, custom commands, engine RPCs; `clawo session-command`) and refuses one that needs a
+  person, `engine_quota` reads how much of an engine account's quota is left (`clawo quota`), `session_aside` asks a
+  side question that leaves the conversation as it was (`clawo session-aside`), and `session_rewind` drops the last
+  turns, optionally restoring their files (`clawo session-rewind`; on `codex-app` it is `codex_rollback`). The
+  `turnCommand` session field runs every message through an engine command (`--turn-command /boost`). `session_send`
+  takes a `model` for one message, and the turn is recorded under it; `session_switch_model` and
+  `POST /session/effort` switch in place where the engine can (`live`); `session_compact` waits for the compaction
+  and returns its token counts; `coding_session_status` adds `contextBreakdown` and `engineTurns`. A goal node, the
+  `goal` template and `clawo goal --native-goal` take `nativeGoal` to run an engine's own goal loop instead of
+  clawo's. An engine without one of these says `… is not supported on <engine>`. Where they run: `session_command`
+  and a `model` per send on every engine but ACP and custom ones; `session_aside` on Claude Code, Codex, Grok and
+  OpenCode 2; `session_rewind` on Claude Code and OpenCode 2 (files too) and Codex (the conversation only);
+  `engine_quota` for Claude Code, Codex, agy, Grok, OpenCode (Go usage limits) and Cursor (the plan only);
+  `nativeGoal` on agy, Grok, Cursor and OpenCode 2; a context breakdown on Claude Code (by category) and Codex (the
+  total).
+- **Claude Code.** `session_command` lists the commands the CLI's `initialize` reports (built-in, skill, plugin,
+  custom) and adds control requests as commands that run beside a turn: `mcp-status`, `mcp-reconnect`, `get-plan`,
+  `background-tasks`, `stop-task`, `ultracode on|off`, `applied-settings`, `permission-rules`, `hooks-listing`,
+  `export-conversation`, `workspace-diff`. It refuses a name the listing does not have, `/config` and
+  `/output-style <style>` (both write the user's settings files). `session_aside` is the CLI's side question;
+  `session_rewind` takes `turns` or a `messageId`, and restores files from the session's file checkpoints after
+  checking they can be; models and efforts switch in place (a model run through the proxy still restarts);
+  `engine_quota` reads the last `rate_limit_event`, or `get_usage` before the first turn; the context breakdown is
+  `get_context_usage`'s. Status adds `fastModeState` and `compactions`. New session options, each for the session
+  only: `fastMode`, `advisor` (`--advisor`) and `outputStyle`.
+- **Codex** (`codex` and `codex-app`). Commands run as app-server RPCs, never as message text — on `codex-app`'s own
+  app-server, on a short-lived one for `codex`: `status`, `usage`, `model`, `mcp` (`reload` on `codex-app`),
+  `skills` (`roots <dir>...` on `codex-app`), `hooks`, `plugins`, `apps`, `experimental`, `permissions`, `config`,
+  `memories [on|off|summary]`, `rename`, `rollout`, `thread`, `items`, `search`, `threads` (the local Codex history),
+  `modes`, `providers`, `requirements`, `exec` (a command in the session's sandbox and directory, no model turn),
+  `compact`, `review` (its reviewer's spend counted), `init`, `inject`, `shell` (on `danger-full-access` only) and
+  each skill by name; on `codex-app` also `ps`, `stop`, `diff`, `queue` (the thread's message queue, each message an
+  engine turn once the thread is idle), `turn` (the running turn's model, effort or reasoning summary, with Codex's
+  `step_model_switching` feature on) and `implement` (runs an approved plan). `engine_quota` reads
+  `account/rateLimits/read`. On `codex`, `session_compact`, `session_aside` and `session_rewind` run on a
+  short-lived app-server; on `codex-app`, `session_aside` is `thread/sample`, cancelled when it times out.
+  `turnCommand` is `/plan` or a skill. On `codex-app`, plan mode is Codex's collaboration mode, a result event
+  carries the turn's diff, `sessionName` names the thread, and `includeHookEvents` streams hook events.
+- **Antigravity (agy).** `session_command` lists and runs agy's info commands, which answer with structured `data`
+  and no turn (`/usage`, `/credits`, `/skills`, `/model`, …), its system commands (`/goal`, `/compact`, `/plan`,
+  `/boost`, `/teamwork` (sent with `[skip-interview]`), `/schedule`, `/browser`, `/learn`) and its skills, and
+  refuses a name agy does not have. `turnCommand` takes `/boost`, `/teamwork`, `/swarm`, `/run-workflow` or a skill.
+  `plan` on a send runs `/plan` and returns the plan; models and efforts switch in place; `nativeGoal` runs agy's own
+  `/goal`; `engine_quota` reads `/usage` and `/credits`; `session_compact` reports the tokens before and after (after:
+  an estimate). The spend of `/teamwork` members, `/swarm` workers, `/run-workflow` agents and subagents is read
+  from their transcripts and counted with the session's. agy's orchestrator models are registered
+  (`gemini-pro-orchestrator`, `-neon`, `-argon`; alias `agy-orchestrator`), an orchestrator turn priced request by
+  request from the conversation's transcript. New `agy-acp` preset (`agy acp`).
+- **Grok Build.** `session_command` lists grok's built-ins, skills and workflows with grok's descriptions, and its
+  TUI commands as needing a person; it refuses a name grok does not have. `session_compact` is judged by the context
+  `/session-info` reports before and after (`ok: false` when it did not shrink), and leaves a conversation with no
+  turns alone. `session_aside` runs on a fork of the conversation with every tool removed. `nativeGoal` runs grok's
+  own `/goal`, its verdict read from grok's goal state. `engine_quota` reads the plan (ACP `_x.ai/billing`) and the
+  rolling 24-hour window from the last usage-limit refusal grok logged. New `grok` ACP preset (`grok agent stdio`)
+  for what a one-shot process cannot finish: background workflows and `/loop`, whose results arrive as engine turns.
+- **Cursor.** `effort`, which Cursor has no flag for, picks the model id for that effort from
+  `cursor-agent models`; models switch in place; images are attached with `--image`. `session_command` and
+  `turnCommand` run Cursor's commands and skills, listed through a short-lived `cursor-agent acp`. The session's
+  `agents` become Cursor subagents. `nativeGoal` runs Cursor's own `/goal` (`clawo goal --cursor --native-goal`).
+  `engine_quota` reports the plan tier (Cursor shows usage windows only in its TUI). New `cursor` ACP preset
+  (`cursor-agent acp`).
+- **OpenCode 2.** A session holds a private OpenCode server while in use (stopped after 30 s unused) and runs its
+  turns as `run --server` clients of it. Through it: steering the turn in flight (cross-session messages,
+  `workflow_steer`, goal steers), the server's own interrupt, OpenCode's commands (`init`, `review`, `goal`,
+  `automation` and custom ones) through `session_command` and `turnCommand`, beside clawo's `shell`, `skill`,
+  `models`, `agents`, `skills`, `mcp`, `usage` and `goal-status`; `session_compact` and `autoCompactPercent`, waited
+  for, with token counts; `session_aside` (`generate`); `session_rewind`, files included; and `nativeGoal`
+  (OpenCode's own `/goal`). `plan` on a send runs OpenCode's plan agent, models and efforts switch in place, and
+  `engine_quota` reads OpenCode Go's usage limits. OpenCode 1 runs a command as `run --command`.
+- Turns an engine starts itself (a `/loop` tick, a scheduled wakeup, a background workflow reporting back, a
+  `codex-app` turn no send waits for) are recorded as their own run-ledger rows (`origin: "engine"`), and an
+  engine's answer that ran no model (`localCommand`) is not recorded as a turn.
+- An ACP agent config can name a protocol extension clawo knows (`extension: "grok"`, as the `grok` preset does):
+  through it the agent reports each turn's usage, and the turns it starts itself arrive as engine turns.
+- The weekly sweep (`scripts/sweep.ts`) also reviews the options an engine hides from `--help` (read from Claude's
+  and Cursor's shipped JavaScript), lists each engine's own slash commands without a model turn (Codex: its
+  app-server methods) and holds every name to a decision in `scripts/sweep-reviewed.json`, and on a live run checks
+  that a session option does not write the user's engine config (Cursor's `--model`, on a scratch config
+  directory). A scan or listing that cannot run fails the sweep. `--only <engines>` runs a subset.
+
+### Changed
+
+- `session_compact` fails on an engine that cannot compact (`cursor`, `acp`, OpenCode 1.x, one-shot custom
+  engines) instead of returning `ok: true` having done nothing, and runs after any message in flight. `codex`,
+  `grok` and OpenCode 2 compact now.
+- `session_send`'s `effort` is taken by claude, codex, codex-app, agy, grok, cursor and opencode, for that turn
+  only: on claude it is the CLI's effort setting, set for the turn and put back after it, instead of an `ultrathink`
+  prefix (`POST /session/effort` sets it in place too); codex and cursor ignored it, and on codex-app it could stay
+  on the thread for later turns. `plan` runs the turn in the engine's own plan mode on claude, codex-app, agy, grok,
+  cursor and opencode and returns to the session's mode after it; on codex and persistent custom engines it is a
+  plan-only prefix. `images` are taken by cursor too.
+- Claude Code sessions keep file checkpoints (`CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1` unless the environment
+  sets it), so a rewind can restore files.
+- On `codex-app`, a turn no send waits for (a goal loop's, a send's that timed out) counts as a turn but never as a
+  success, and is an engine turn when no goal owns the thread.
+- A Grok session refuses, before anything runs, a message grok's print mode cannot do — a TUI command (which
+  headless grok would send to the model as text), `/loop`, a workflow launch, `/feedback`, `/context` — naming what
+  to use instead. `/compact` sent as a message is compacted and checked.
+- Read-only Cursor sessions run in Cursor's Ask mode (`--mode ask`) instead of Plan mode, behind the same deny
+  config. A `/goal <objective>` message on Cursor is refused with a pointer to the native goal.
+- OpenCode 2 turns no longer run on `--standalone` by default; they fall back to it when the held server fails to
+  start, and `CLAWO_OPENCODE_STANDALONE=1` keeps every turn there.
+- Tested engine versions: Antigravity 1.5.17 → 1.5.19.
+
+### Fixed
+
+- **Claude Code.** A command the CLI answers itself (`/usage`, `/context`, a bare `/goal`) no longer counts as a
+  turn or sets the session's context size to zero; a forked skill that runs a model (`/code-review`) is still a
+  turn. A `/loop` tick or a scheduled wakeup no longer answers the send waiting or counts as its success: it is an
+  engine turn. `ultracode` sessions allow the Workflow tool, which the default spawn otherwise refused on every
+  call. The session's start time no longer moves with every command.
+- **Codex (`codex-app`).** A sub-agent's turn no longer answers the parent's send (with the sub-agent's text, turn
+  count and usage): only the session thread's notifications reach its turn, and every thread's usage is added up.
+  `session_compact` and `autoCompactPercent` wait for the compaction to end, so the send after it no longer fails with
+  `ActiveTurnNotSteerable`, and a compaction is not counted as a turn. A session no longer records its project as
+  trusted in `~/.codex/config.toml`: a new thread opens read-only and gets its sandbox before any turn, and, as with
+  `codex exec`, a project's own `.codex/` config loads only where the user trusts the project. `codex_rollback` counts
+  only the turns a user message started, so it no longer fails with "no persisted start boundary" after a compaction.
+  A thread the server reroutes to another model (`model/rerouted`) is billed at that model.
+- **Codex (`codex`).** Sub-agents' spend, which `codex exec --json` does not report, is read from their rollout files
+  and counted.
+- **Antigravity (agy).** A turn on a resumed conversation was billed for the whole conversation again (agy's result
+  reports the conversation's running total); each turn is now billed from its own requests. A command that runs no
+  model — an info command, even one with an empty answer (`/agents`, `/hooks`), or one agy refuses as interactive-only
+  (`/btw`, `/clear`) — no longer counts as a turn or fails as an empty reply. `session_compact` returned before the
+  compaction finished, which then counted as a failed turn; it now waits, and a compaction is not a turn. A command in
+  a read-only session, or as the first message under `appendSystemPrompt`, reached the model as text. Orchestrator
+  models failed on the `--effort` agy refuses for them. A session without a model was billed at Flash while running
+  agy's default; it is billed at the model agy reports. A turn the timeout cut short lost its spend.
+- **Grok Build.** A turn whose `end` line leaves spend out (a cut-off subagent, `cost_is_partial`) is costed from
+  `grok usage <id>`.
+- **Cursor.** Sessions no longer change Cursor's default model: `cursor-agent --model` stores it in
+  `~/.cursor/cli-config.json`, so each session runs on a config directory of its own and always passes `--model`
+  (`auto` by default). A turn is billed at the model id it was given, not Cursor's display name.
+  `permissionMode: "plan"` is read-only (it ran with `--force`). A plan-mode turn returns its plan (it returned an
+  empty reply). `/loop` returns with the loop's first turn and reports each later tick as an engine turn until
+  `session_interrupt` (it never returned).
+
+## [7.37.1] - 2026-11-27
+
+### Fixed
+
+- A post the runtime wrote — a steer, a council injection, a gate question or answer, a verdict, a round report, an
+  autoloop message, a message between sessions — that an agent removes from the forum's spool, or rewrites there, is
+  still read, listed and handed over as the runtime wrote it: readers take it from the run's durable copy, which the
+  forum's ledger names. Its id is not given out again.
+
+## [7.37.0] - 2026-11-27
+
+### Added
+
+- **The run forum carries every mode's messages.** Every message between a run's agents, the orchestrator and the
+  user is a post on the run's forum, which every run now has. `forum` decides only whether the agents are on it
+  (briefed, able to run `clawo forum`, pushed what is addressed to them). Decisions never come from it: council
+  votes, verifier verdicts, gate approvals, autoloop controls and acceptance are still read from an agent's own reply
+  or from the kernel; a post only mirrors them.
+  - Two reserved names, `user` and `orchestrator`, speak for the person who started the run and for clawo. A post
+    under either counts only when the forum's authored ledger, which only the runtime writes, holds it; any other line
+    under those names is shown as `user (unverified)` and treated as an agent's. Pushed posts are framed by who wrote
+    them, and agent text that reaches another agent's prompt is fenced.
+  - **Workflows.** `workflow_steer` posts the steer as the user's `FIX: …`, so running agents that take input
+    mid-turn have it at once; the queue and its restart accounting are unchanged. A node's output is posted as
+    `DONE: <member> output` when the node ends. A `human_gate` asks `ASK @user: …`, and `workflow_approve`,
+    `POST /workflow/<id>/approve` and `clawo workflow approve --comment` take a comment, posted with the answer and
+    handed to the next agent. The verifier mirrors its verdict. A verifier's fixer, a fan-out's synthesis and a
+    subflow's agents are members. `workflow_start` takes `forum` for every template; `clawo solve --forum`,
+    `clawo goal --forum`.
+  - **Council.** Seats are members for their rounds (on by default; `forum: false` turns it off). Each round report
+    is posted for its seat, and the next round's history is built from those posts. Seats ask and answer each other
+    mid-round and post their reviews (`council_review` returns them as `forumReviews`). `council_inject` posts the
+    user's message: it works from any process, adds to earlier messages instead of replacing them, reaches running
+    seats mid-turn and every seat's next round. `workflow_steer` reaches a council's next round. UltraApp's build
+    council runs on its build run's forum, and each round is a build event the narrator reports.
+  - **Autoloop.** The Planner, Coder and Reviewer are members (on by default; `forum: false` on `autoloop_start`
+    turns it off); the Reviewer posts and reads nothing of the others. The loop's messages are posted — directives,
+    acknowledgements, iteration summaries, verdicts with audit notes, errors, the user's chat — and the Planner's and
+    Coder's turns carry the posts addressed to them. `workflow_steer` reaches a running autoloop.
+  - **Ultraplan and ultrareview** run on a forum by default. Each reviewer posts its findings as it finds them and
+    sees no other reviewer's posts; `ultrareview_status` reports `forum: { posts, failTitles, openAsks }` while the
+    review runs. The planner asks the user with `ASK @user: …`; `ultraplan_status` lists those as `openAsks`, and a
+    `workflow_forum post` answers it during the planner's turn. ACP's ultraplan and ultrareview modes stream new post
+    titles as thoughts.
+  - **Sessions.** Cross-session messages (`session_send_to`, `team_send`, broadcasts) are posts on a session forum
+    (`fm-sessions-…`, one per server process), delivered as before. A session answers a message with a
+    `<new-forum-post re="p…">` block in its reply, and the answer goes back to the sender. Handoffs are recorded there.
+  - `workflow_forum` takes `author` (`orchestrator`, `user`), `re` and `to`, returns a post's notes and each listed
+    post's `authority`, and lists any run's forum or a session forum (`fm-…`).
+  - The dashboard shows each run's forum live in the Runs, Council and Autoloop views, with who each post speaks for,
+    and posts to a run as the user. `/workflow/<id>/events` and `/autoloop/<id>/events` send `forum_post` events.
+
+### Changed
+
+- A fan-out's synthesis pass always runs read-only (`permissionMode: "plan"` and `sandboxMode: "read-only"`; plan
+  alone on ACP); `synthesisPermissionMode` no longer has an effect.
+- Sessions a run started (a council, an autoloop, a fan-out, a workflow node) are left out of broadcasts and
+  `team_list`, and `session_send_to` to or from one is refused with a pointer to `workflow_forum post` on its run.
+  Claude Code sessions a mode starts refuse native peer messages unless the mode sets `crossSessionInbound`. A
+  session cannot message itself.
+- `session_inbox` shows the newest 200 messages, read or not, and counts a message read once it was handed over.
+- The forum's spool is created owner-only (`0700`/`0600`), removed when its run ends and put back from the run
+  directory when it is needed again; spools of finished or deleted runs are removed when a server starts. Deleting a
+  run removes its spool, so a run that reuses the id starts on an empty forum.
+
+### Fixed
+
+- **A run left behind by a reboot can be resumed again.** On the same host a lease was judged only by whether its
+  pid was alive. After a reboot, or once the owner exited, that pid could be reused by an unrelated process, and
+  the run then stayed locked with no owner to release it. On Linux the lease now also records the host's boot id
+  and the owner process's start time: a lease taken under another boot, or whose pid now belongs to a process
+  started at a different time, is stale. Leases written before this change are judged by the pid alone.
+- A steer that a running goal took but never handed over was lost and still counted as consumed; it now goes back to
+  the run's queue for the next node.
+- `council_inject`, `council_status`, `council_abort` and `council_review` work on councils started from the
+  `council` template or a custom spec (they assumed node id `main`), and a council resumed after a stop goes on from
+  the last round every seat finished instead of starting over.
+- A Codex council seat in its `workspace-write` sandbox could not commit in its worktree, since git's metadata lies
+  outside the sandbox; the council now commits the seat's changes to its `council/<name>` branch after each of its
+  turns, running nothing the seat wrote (no hooks, no fsmonitor, no submodules).
+- `ultraplan_status`'s `sessionName` names the planner's actual session.
 
 ## [7.36.0] - 2026-11-27
 
@@ -88,7 +1322,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **A Claude Code goal moves to the next Claude account at a usage limit.** With `claudeAccount` (`clawo goal
-  --claude-account auto`, or `claudeAccount` on a goal node or the `goal` template of `workflow_start`), a turn
+--claude-account auto`, or `claudeAccount` on a goal node or the `goal` template of `workflow_start`), a turn
   the account refuses moves the goal's session to the next available account in the rotation, continuing the
   same conversation, and the goal resumes at once instead of waiting for the limit to reset. A goal drives its
   turns inside its session, so the rotation `sendMessage` applies after each turn never saw them.
@@ -107,7 +1341,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   description when many skills are installed; ours spent them on a definition, so a Codex session asked for a
   second opinion from Gemini or a review by several models did not reach for it. The description now starts
   with those scenarios, and also names metric checks and comparing models across runs (`clawo runs --by
-  model`).
+model`).
 
 ## [7.32.0] - 2026-11-24
 
@@ -120,10 +1354,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the benchmark scripts a metric runs are protected like the tests.
 - **One ledger row per workflow run.** As a run ends it writes its verdict, cost, duration and spend by engine and
   model (`~/.claw-orchestrator/runs/outcomes/`), goals included, whose spend no turn row recorded. `clawo runs --by
-  model` (or `engine`, `workflow`, `run`) compares the verified rate, cost and cost per verified run across runs;
+model` (or `engine`, `workflow`, `run`) compares the verified rate, cost and cost per verified run across runs;
   `GET /runs/outcomes` serves the same.
 - **Runs in a worktree of their own.** `isolation: "worktree"` on a spec (`clawo solve --isolate`, `clawo goal
-  --isolate`, `isolation` on `workflow_start`) runs the workflow in a git worktree of the repository's HEAD, on a
+--isolate`, `isolation` on `workflow_start`) runs the workflow in a git worktree of the repository's HEAD, on a
   local branch `clawo/<runId>`, with the checkout's untracked `node_modules`/`.venv` linked in. The caller's
   checkout is never written; when the run ends — verified or not — what it left is committed to the branch and the
   worktree is removed, and a resume checks the branch out again. Nothing is pushed.
@@ -274,7 +1508,7 @@ Found by reviewing this repository with three engines on clawo's own fan-out:
   (`outputSchema`) and `addDir` (writable roots under workspace-write).
 - **Antigravity**: `jsonSchema` (`--json-schema`, checked at start), `addDir`, `agent` and `disableSlashCommands`.
 - **Grok**: `trustProject` (`--trust`), `addDir`, `debug` / `debugFile`, `worktree`, and `sandboxMode:
-  'workspace-write'` as `--sandbox workspace`. Text and tool events now stream as they arrive.
+'workspace-write'` as `--sandbox workspace`. Text and tool events now stream as they arrive.
 - **OpenCode**: `agent`, `--thinking` (reasoning now reaches the stream), `dangerouslySkipPermissions` as `--auto`,
   the session name as `--title`, `forkSession` as `--fork`, `noSessionPersistence` as `--archived` (V2) plus deletion
   of the session on stop, `bare` as `--pure` (V1), `customSessionId` on V2, and V2 retry counts.
@@ -344,7 +1578,7 @@ Found by reviewing this repository with three engines on clawo's own fan-out:
   a large JSON file was attached as broken text, and `read` printed it ahead of the title. It is now parsed whole,
   picked, kept compact within 2,000 characters, and shown by `read` as one line of at most 300 after the body.
 - **Forum tags are the forum's own.** Any leading capitals counted as a tag, so a title such as `R1 Barrow Warden
-  cannot be killed` was tagged `R1`. Tags are now `WIN`, `FAIL`, `ASK`, `FIX`, `DONE` and `INFO`; other leading
+cannot be killed` was tagged `R1`. Tags are now `WIN`, `FAIL`, `ASK`, `FIX`, `DONE` and `INFO`; other leading
   capitals are passed over, and the metrics count a post with none as `OTHER`.
 
 ## [7.27.0] - 2026-11-20
@@ -613,8 +1847,7 @@ Found by reviewing this repository with three engines on clawo's own fan-out:
   a route that fails after it has started answering closes the connection instead of throwing again.
 - **`/health` answers before anything else reads the request.** It is the one route open without a token,
   yet it buffered up to 5 MB of a POST body and counted against the rate limit that authenticated clients
-  from the same address share, so unauthenticated requests could fill the heap or keep those clients at
-  429. It now answers without reading a body and is not rate-limited, and a request the rate limit refuses
+  from the same address share, so unauthenticated requests could fill the heap or keep those clients at 429. It now answers without reading a body and is not rate-limited, and a request the rate limit refuses
   no longer extends the window.
 - **The UltraApp router survives an app that fails mid-response.** When an app reset the connection after
   its response had started, the router wrote a second status line and the server process exited. It now
@@ -881,7 +2114,6 @@ Found by reviewing this repository with three engines on clawo's own fan-out:
   judge reads everything after `/goal` as the condition, asked to see those checks pass, and blocked the stop
   until the CLI gave up. They are now sent as an ordinary message just before `/goal`, which carries the
   objective word for word. Steers that arrive before a Claude goal is set go the same way.
-
 
 ## [7.17.1] - 2026-11-03
 

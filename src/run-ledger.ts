@@ -23,8 +23,13 @@ import os from 'os';
 import path from 'path';
 import type { Logger } from './logger.js';
 import type { EngineType } from './types.js';
+import { clawoVersion } from './provenance.js';
 
 // ─── Row shape ──────────────────────────────────────────────────────────────
+
+/** What limited a turn (`RunLedgerRow.limited`): an engine's usage or rate limit, or a spend cap. */
+export type RunLimit = 'usage' | 'rate' | 'budget';
+export const RUN_LIMITS: readonly RunLimit[] = ['usage', 'rate', 'budget'];
 
 export interface RunLedgerRow {
   /** ISO timestamp of turn completion. */
@@ -59,8 +64,22 @@ export interface RunLedgerRow {
   error?: string;
   /** The model refused and the engine re-ran this turn on another one (Claude's refusal fallback). */
   refusalFallback?: { from: string; to: string; category?: string };
+  /**
+   * The engine refused this turn on a usage (`usage`) or rate (`rate`) limit and
+   * the session moved to its next engine (`fallbackEngines`): the turn sent there
+   * is the session's next row, under that engine. `budget`: the turn was stopped
+   * while it ran, its session tree past a `maxBudgetUsd` (`LiveBudgetWatch`).
+   */
+  limited?: RunLimit;
+  /**
+   * `engine`: a turn the engine started itself (a `/loop` tick, a scheduled
+   * wakeup, a background workflow reporting back), not a send. Absent on sends.
+   */
+  origin?: 'engine';
   /** council id / fanout id / autoloop run id / workflow run id, when this turn belongs to one. */
   parent?: string;
+  /** The session whose agent delegated the work, on a turn of a session it delegated to (`delegation`). */
+  delegatedBy?: string;
 
   // ─── Verification (v6) ────────────────────────────────────────────────────
   // Every field below is optional and absent on rows written before 6.0.0. The
@@ -88,6 +107,24 @@ export interface RunLedgerRow {
   repoLang?: string;
   /** Caller-declared task class. Never inferred — an inferred label is not a label. */
   taskKind?: string;
+  /**
+   * True when the turn's message carried its limits note (the clock, when its
+   * time limit ends, the spend left: `SessionConfig.turnNote`). Absent when it
+   * did not, and on rows written before the note existed.
+   */
+  turnNote?: boolean;
+
+  // ─── Provenance ───────────────────────────────────────────────────────────
+  // Absent on rows written before they were recorded.
+
+  /** The claw-orchestrator version that recorded the row. */
+  clawoVersion?: string;
+  /**
+   * The engine CLI version the turn ran on, as its `--version` printed it. Absent
+   * when it could not be read, and for a custom engine or ACP agent given inline
+   * rather than as a bundled preset.
+   */
+  engineVersion?: string;
 }
 
 export interface RunLedgerQuery {
@@ -98,6 +135,8 @@ export interface RunLedgerQuery {
   parent?: string;
   /** `true` keeps only verified rows, `false` keeps only refuted ones. Unset keeps all. */
   verified?: boolean;
+  /** Only rows a limit stopped this way (`RunLedgerRow.limited`). */
+  limited?: RunLimit;
   /** Most recent N rows (applied after filtering). Default 200. */
   limit?: number;
 }
@@ -145,7 +184,7 @@ export function appendRunRow(row: RunLedgerRow, logger?: Logger): void {
   try {
     const file = shardFor(row.ts);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, JSON.stringify(row) + '\n');
+    fs.appendFileSync(file, JSON.stringify({ ...row, clawoVersion: row.clawoVersion ?? clawoVersion() }) + '\n');
   } catch (err) {
     logger?.warn?.(`[run-ledger] append failed: ${(err as Error).message}`);
   }
@@ -234,6 +273,7 @@ export function readRunLedger(query: RunLedgerQuery = {}, logger?: Logger): RunL
       if (query.session && row.session !== query.session) continue;
       if (query.engine && row.engine !== query.engine) continue;
       if (query.parent && row.parent !== query.parent) continue;
+      if (query.limited && row.limited !== query.limited) continue;
       if (query.verified !== undefined && row.verified !== query.verified) continue;
       out.push(row);
       if (out.length >= limit) return out.reverse();
@@ -343,7 +383,15 @@ export function formatRunTable(rows: RunLedgerRow[]): string {
       // `ok: false` does not imply error text: a turn the engine declined to count as
       // succeeded (codex-app `interrupted`, agy's non-SUCCESS status) resolves without
       // throwing, so there is nothing to quote. Say so rather than print a bare label.
-      r.ok ? 'ok' : r.error ? `error: ${r.error.slice(0, 60)}` : 'not counted as succeeded',
+      r.limited === 'budget'
+        ? 'stopped at spend cap'
+        : r.limited
+          ? `${r.limited} limit, moved to the next engine`
+          : r.ok
+            ? 'ok'
+            : r.error
+              ? `error: ${r.error.slice(0, 60)}`
+              : 'not counted as succeeded',
     ].join(' ');
   });
   const s = summarizeRuns(rows);
@@ -378,6 +426,8 @@ export interface RunAgentSpend {
   costUsd: number;
   /** Turns recorded for it; a goal counts as one. */
   turns: number;
+  /** The engine CLI version its turns ran on, when their rows recorded one. */
+  engineVersion?: string;
 }
 
 export interface RunOutcomeRow {
@@ -398,6 +448,10 @@ export interface RunOutcomeRow {
   evidenceId?: string;
   /** The local branch the run's work was saved to, when it ran in a worktree of its own. */
   branch?: string;
+  /** The session the run was started for (a mode, a delegate call), whose tree its spend counts in. */
+  parentSession?: string;
+  /** The claw-orchestrator version that recorded the row; absent on rows written before it was. */
+  clawoVersion?: string;
 }
 
 export type RunOutcomeGrouping = 'model' | 'engine' | 'workflow';
@@ -429,18 +483,27 @@ export function appendRunOutcome(row: RunOutcomeRow, logger?: Logger): void {
     const day = row.ts.slice(0, 10).replace(/[^0-9-]/g, '');
     const file = path.join(outcomesDir(), `${day}.jsonl`);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, JSON.stringify(row) + '\n');
+    fs.appendFileSync(file, JSON.stringify({ ...row, clawoVersion: row.clawoVersion ?? clawoVersion() }) + '\n');
   } catch (err) {
     logger?.warn?.(`[run-ledger] run row append failed: ${(err as Error).message}`);
   }
 }
 
-/** Spend by engine and model from a run's turn rows. */
+/**
+ * Spend by engine, model and engine version from a run's turn rows. Rows
+ * written before versions were recorded group under their engine and model alone.
+ */
 export function spendFromTurns(rows: RunLedgerRow[]): RunAgentSpend[] {
   const by = new Map<string, RunAgentSpend>();
   for (const r of rows) {
-    const key = `${r.engine}|${r.model ?? ''}`;
-    const s = by.get(key) ?? { engine: r.engine, ...(r.model ? { model: r.model } : {}), costUsd: 0, turns: 0 };
+    const key = `${r.engine}|${r.model ?? ''}|${r.engineVersion ?? ''}`;
+    const s = by.get(key) ?? {
+      engine: r.engine,
+      ...(r.model ? { model: r.model } : {}),
+      costUsd: 0,
+      turns: 0,
+      ...(r.engineVersion ? { engineVersion: r.engineVersion } : {}),
+    };
     s.costUsd = round4(s.costUsd + (r.costUsd || 0));
     s.turns++;
     by.set(key, s);

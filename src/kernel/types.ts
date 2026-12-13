@@ -16,6 +16,7 @@
 import type { TestSnapshot } from '../verify/protected-tests.js';
 import type { AcceptanceContract } from '../verify/contract.js';
 import type { AgentBinding, EngineType } from '../types.js';
+import type { SwarmSpec } from '../swarm.js';
 
 // ─── Run + node state ───────────────────────────────────────────────────────
 
@@ -50,6 +51,8 @@ export type NodeKind =
   | 'subflow'
   | 'autoloop'
   | 'goal'
+  | 'map'
+  | 'swarm'
   | 'ultraapp_synth'
   | 'ultraapp_deploy';
 
@@ -97,7 +100,49 @@ export interface AgentNode extends NodeBase, AgentBinding {
   appendSystemPrompt?: string;
   /** Tools the session may not use (`--disallowed-tools`). Engines `claude` and `grok`; refused on the others. */
   disallowedTools?: string[];
+  /** Tools the session runs without asking (`--allowed-tools`). Engines `claude` and `grok`; ignored on the others. */
+  allowedTools?: string[];
+  /**
+   * Map or fan-out nodes whose agents worked in worktrees of their own
+   * (`workspace: 'worktree'`), for an agent that merges their branches into its
+   * directory: the branches are listed in its prompt in full, whatever the
+   * excerpt of those nodes' output cuts, and once its turn ends each branch of
+   * an item or agent that succeeded must be merged into its directory's HEAD
+   * (`git merge-base --is-ancestor`). One that is not fails the node, naming it.
+   */
+  mergeBranchesOf?: string[];
+  /**
+   * After a turn that succeeded, commit what the turn changed in the node's
+   * directory on the branch it is on, so a later node's worktrees, which start
+   * from HEAD, have it. Files that were uncommitted before the turn and that it
+   * left as they were are not part of the commit.
+   */
+  commitTurn?: boolean;
+  /** The name this node's agent is on the run forum as. Default: the node id. */
+  forumName?: string;
+  /**
+   * Whether this node's writing sessions take turns with the other writing
+   * sessions in their workspace, as `workspaceLock` on a session (default
+   * `serialize`); `off` lets them write alongside.
+   */
+  workspaceLock?: 'serialize' | 'off';
+  /**
+   * On a run with a forum: what the brief asks of this agent when it posts, in
+   * place of the default sentences after the tag list (a mode's own rules).
+   */
+  forumNorms?: string;
+  /**
+   * The reply is a JSON value that conforms to this JSON Schema: the schema
+   * object, its JSON text, or the path of a file holding it (relative to the
+   * node's directory). The value, validated (`structured-output.ts`), is the
+   * node's `structured` output, which a `map` node and a `structured_eq`
+   * condition read. A reply that carries none fails the node.
+   */
+  jsonSchema?: NodeJsonSchema;
 }
+
+/** A JSON Schema as a node takes it: the object, its JSON text, or a file path. */
+export type NodeJsonSchema = string | Record<string, unknown>;
 
 /**
  * One agent in a fan-out or council.
@@ -122,6 +167,9 @@ export interface FanoutAgentSpec extends AgentBinding {
   permissionMode?: string;
   /** Engine-agnostic sandbox; `read-only` holds on every engine that supports it. */
   sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+  /** Fan-out only: tools the agent runs without asking, and tools it may not use. Engines `claude` and `grok`. */
+  allowedTools?: string[];
+  disallowedTools?: string[];
   baseUrl?: string;
   ultracode?: boolean;
   /**
@@ -144,8 +192,25 @@ export interface FanoutAgentSpec extends AgentBinding {
   capacityRetry?: { max: number; backoffMs?: number };
   /** Goal agents: an active goal with no turn and no news for this long is resumed. */
   stallMs?: number;
-  /** Goal agents: how long the goal may run. Default: the kernel's node timeout. */
+  /**
+   * Goal agents: how long the goal may run, from when the fan-out starts it, a
+   * wait for its workspace included. Default: none of its own; the fan-out's
+   * timeout bounds it.
+   */
   timeoutMs?: number;
+  /**
+   * Fan-out only: the reply is a JSON value that conforms to this schema, as on
+   * an agent node; the validated value is on the agent's result (`structured`).
+   */
+  jsonSchema?: NodeJsonSchema;
+  /**
+   * Fan-out only: `worktree` runs the agent in a git worktree of its own, on a
+   * branch of its own from the fan-out directory's HEAD. What it leaves is
+   * committed to the branch when it ends and the worktree is removed; the
+   * branch is on its result, for a verifier to pick a winner from
+   * (`VerifierNode.candidates`).
+   */
+  workspace?: 'worktree';
 }
 
 export interface FanoutNode extends NodeBase {
@@ -157,6 +222,8 @@ export interface FanoutNode extends NodeBase {
   synthesisModel?: string;
   /** The ACP agent preset for a synthesis pass on engine `acp`. */
   synthesisAcpAgent?: string;
+  /** The A2A agent (a preset id or its URL) for a synthesis pass on engine `a2a`. */
+  synthesisA2aAgent?: string;
   synthesisPermissionMode?: string;
   maxTurnsPerAgent?: number;
   maxBudgetUsd?: number;
@@ -167,6 +234,33 @@ export interface FanoutNode extends NodeBase {
    * falls back to `timeoutMs`, which is what the field meant before.
    */
   agentTimeoutMs?: number;
+  /**
+   * On a run with a forum, put each agent's forum brief after its prompt rather
+   * than in front of it, so the prompt's first line stays the agent's role.
+   */
+  forumBriefAfter?: boolean;
+  /**
+   * On a run with a forum: what each agent's brief asks of it when it posts, in
+   * place of the default sentences after the tag list (a mode's own rules).
+   */
+  forumNorms?: string;
+  /**
+   * `workspaceLock` for every agent's session, goal agents' included (default
+   * `serialize`): agents that can write and share a workspace take turns — a
+   * goal agent for as long as its goal is active — while read-only agents, and
+   * agents each in a workspace of its own, run in parallel. Each agent waits for
+   * its workspace for as long as the node may run. `off` runs writable agents
+   * in one workspace in parallel too.
+   */
+  workspaceLock?: 'serialize' | 'off';
+  /**
+   * On a run with a forum, `false`: the agents post to it and do not read it.
+   * Their brief lists no posts and names no command to read, and a teammate's
+   * post reaches them only when it names them as an explicit recipient; the
+   * user's and the orchestrator's posts to them, or to the whole run, still do.
+   * For agents that must work independently of each other, such as reviewers.
+   */
+  forumCanRead?: boolean;
 }
 
 /** One council seat: a fan-out agent plus the emoji its charter and transcript show. */
@@ -202,6 +296,32 @@ export interface VerifierNode extends NodeBase {
   fixer?: AgentBinding & {
     permissionMode?: string;
     sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+    /** Tools the fix session runs without asking, and tools it may not use. Engines `claude` and `grok`. */
+    allowedTools?: string[];
+    disallowedTools?: string[];
+  };
+  /**
+   * Commit what each fix round changed on the branch the directory is on, as an
+   * agent node's `commitTurn` does, so a later node's worktrees, which start
+   * from HEAD, have the repair.
+   */
+  commitFixes?: boolean;
+  /**
+   * A fan-out node whose agents worked in worktrees of their own
+   * (`workspace: 'worktree'`): the verifier picks one of their branches and
+   * lands it in its directory before it checks the tree. The contract decides
+   * first (a candidate whose required checks fail is out), then a metric check
+   * of the contract among those left, then `select.judges`; a tie nothing
+   * breaks goes to the agent listed first. Why the winner won is on the node's
+   * data (`selection`).
+   */
+  candidates?: string;
+  /** How `candidates` are compared after the contract. */
+  select?: {
+    /** The id of the contract's `metric` check to rank by; default its first metric check. */
+    metric?: string;
+    /** Read-only judges that compare the candidates still tied; the majority wins. */
+    judges?: AgentBinding[];
   };
 }
 
@@ -227,7 +347,13 @@ export type RouterCondition =
    * on its own. The `solve` repair loop read as "red AND budget left" and
    * behaved as "budget left".
    */
-  | { type: 'and'; all: RouterCondition[] };
+  | { type: 'and'; all: RouterCondition[] }
+  /**
+   * A field of a node's structured output (`jsonSchema`) equals a JSON scalar.
+   * `field` is a dotted path (`verdict`, `review.blocking`, `items.0.id`); empty,
+   * the value itself. Strict equality, so `"1"` is not `1`.
+   */
+  | { type: 'structured_eq'; node: string; field: string; value: string | number | boolean | null };
 
 export interface RouterNode extends NodeBase {
   kind: 'router';
@@ -258,8 +384,8 @@ export interface AutoloopNode extends NodeBase {
 
 /**
  * A `/goal`: one thread working on one objective, turn after turn on its own,
- * until the goal leaves `active`. A Codex `codex-app` thread by default, or a
- * Claude Code session with `engine: 'claude'`.
+ * until the goal leaves `active`: a Codex `codex-app` thread, a Claude Code
+ * session, or a conversation on another goal engine (`GoalNode.engine`).
  *
  * The thread id is checkpointed on the node, so a resumed run reattaches the
  * same thread rather than starting the objective over. A revisit after a red
@@ -268,7 +394,17 @@ export interface AutoloopNode extends NodeBase {
  * wall-clock budget.
  */
 /** The engines a goal runs on. */
-export const GOAL_ENGINES = ['claude', 'codex', 'codex-app', 'agy', 'grok', 'opencode', 'cursor', 'acp'] as const;
+export const GOAL_ENGINES = [
+  'claude',
+  'codex',
+  'codex-app',
+  'agy',
+  'grok',
+  'opencode',
+  'cursor',
+  'acp',
+  'a2a',
+] as const;
 export type GoalEngine = (typeof GOAL_ENGINES)[number];
 
 export interface GoalNode extends NodeBase {
@@ -276,13 +412,24 @@ export interface GoalNode extends NodeBase {
   objective: string;
   /**
    * Who runs the goal: Codex (`codex`, a `codex-app` thread) or Claude Code run
-   * the goal loop themselves; on `agy`, `grok`, `opencode` and `acp` clawo runs
-   * it turn by turn (`TurnGoalSession`). Omitted, the configured default engine,
-   * fixed when the run starts.
+   * the goal loop themselves; on `agy`, `grok`, `cursor`, `opencode`, `acp` and
+   * `a2a` clawo runs it turn by turn (`TurnGoalSession`), unless `nativeGoal` runs
+   * the engine's own. Omitted, the configured default engine, fixed when the run
+   * starts.
    */
   engine?: GoalEngine;
   /** The ACP agent preset, for `engine: 'acp'`. */
   acpAgent?: string;
+  /**
+   * Engines the goal goes on on, in order, when it stops on a usage limit (after
+   * Claude Code's other accounts): `"codex"`, `"agy:gemini-4-neon"`, `"acp:<preset>"`
+   * — goal engines only. The objective continues there in this node, with what the
+   * engine before handed over; the spend of every engine is the node's. Omitted, the
+   * defaults file's `fallbackEngines` for the goal's engine.
+   */
+  fallbackEngines?: string[];
+  /** The A2A agent, a preset id or its URL, for `engine: 'a2a'`. */
+  a2aAgent?: string;
   cwd?: string;
   model?: string;
   effort?: string;
@@ -296,6 +443,20 @@ export interface GoalNode extends NodeBase {
   claudeAccount?: string;
   /** Argv prefix the engine runs under, e.g. a sandbox wrapper. Caller-authored. */
   launcher?: string[];
+  /**
+   * Whether the goal's session holds its workspace while the goal is active, as
+   * `workspaceLock` on a session (default `serialize`); `off` lets it write
+   * alongside the other writing sessions there.
+   */
+  workspaceLock?: 'serialize' | 'off';
+  /**
+   * How long the goal waits for its workspace, each time it is set or resumed,
+   * while other writing sessions hold it, as `workspaceLockTimeoutMs` on a
+   * session (default one hour). A fan-out gives its goal agents its own
+   * timeout, so a goal waits for the agents ahead of it for as long as the
+   * fan-out may run.
+   */
+  workspaceLockTimeoutMs?: number;
   /**
    * Start on this existing codex-app thread instead of a new one: its goal is
    * replaced by `objective`, and the agent keeps the thread's history. Used
@@ -318,6 +479,127 @@ export interface GoalNode extends NodeBase {
    * as on the other engines.
    */
   disallowedTools?: string[];
+  /** The name this goal is on the run forum as. Default: the node id. */
+  forumName?: string;
+  /**
+   * Run the engine's own goal loop instead of clawo's turn loop, on an engine
+   * whose session has one (`ISession.nativeGoalSession`); refused when the
+   * session has none. Claude Code and Codex run their own loop either way.
+   */
+  nativeGoal?: boolean;
+  /**
+   * An engine command each of clawo's goal turns goes through (agy `/boost`), on
+   * the goal's own engine; a fallback engine runs its turns without it. Only
+   * where clawo runs the turns: refused on Claude Code and Codex, and with
+   * `nativeGoal`, whose engines run their goal loops themselves. A goal takes no
+   * `mode`: it is a mode of its own.
+   */
+  command?: string;
+  /**
+   * Judges on other engines decide when the goal is met. Once the agent says it
+   * is, each judge, a read-only session in the goal's directory, reviews the
+   * work against the objective; the goal is complete only when every judge
+   * agrees, and otherwise goes back to work on its thread with their reasons.
+   * Their spend is the node's. `true` picks one judge on an engine other than
+   * the goal's; a list names the engines (`"codex"`, `"claude:opus"`,
+   * `"acp:<preset>"`).
+   */
+  judge?: boolean | string[] | GoalJudgeSpec;
+}
+
+export interface GoalJudgeSpec {
+  engines: string[];
+  /** Times the judges may send the goal back to work before the node fails. Default 3. */
+  maxRounds?: number;
+  /** One judge's turn. Default 20 minutes. */
+  timeoutMs?: number;
+}
+
+/** The agent each item of a `map` node runs. */
+export interface MapAgentSpec extends AgentBinding {
+  /**
+   * The prompt for one item. `{{item}}` is the item (a string as it is, anything
+   * else as JSON), `{{item.<key>}}` one field of an object item, `{{index}}` its
+   * 1-based position. The item came from an agent, so it is fenced as data; a
+   * prompt that names no `{{item…}}` gets the item after it.
+   */
+  prompt: string;
+  permissionMode?: string;
+  sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+  /**
+   * Tools each item's session runs without asking, and tools it may not use. Engines `claude` and
+   * `grok`: an item on another engine runs without the allowed ones, and is refused with denied ones.
+   */
+  allowedTools?: string[];
+  disallowedTools?: string[];
+  appendSystemPrompt?: string;
+  /** The reply of each item is a JSON value that conforms to this schema, as on an agent node. */
+  jsonSchema?: NodeJsonSchema;
+  /** Its directory, absolute or relative to the node's. */
+  cwd?: string;
+  /** One item's turn. Default: a fan-out agent's (30 minutes). */
+  timeoutMs?: number;
+  /**
+   * `worktree` runs each item in a git worktree of its own, on a branch of its
+   * own from the node directory's HEAD, as a fan-out agent's (`FanoutAgentSpec.workspace`):
+   * what the item leaves is committed to its branch when it ends and the
+   * worktree is removed. The branch is on the item's result. A revisit of the
+   * node starts new branches, from the HEAD as it is then.
+   */
+  workspace?: 'worktree';
+}
+
+/**
+ * One agent per item of an earlier node's structured output: the array at
+ * `over.field` of `over.node`'s `structured` value. At most `maxItems` (32) run,
+ * no more at once than there are session slots (and `concurrency`, when set);
+ * the results are in the items' order. The node's own `structured` output is
+ * the array of each item's result: its structured value with `agent.jsonSchema`,
+ * its reply text otherwise, `null` for an item that failed.
+ */
+export interface MapNode extends NodeBase {
+  kind: 'map';
+  over: { node: string; field?: string };
+  agent: MapAgentSpec;
+  /**
+   * Engines assigned to the items in turn (`"codex"`, `"claude:opus"`,
+   * `"acp:<preset>"`): item 1 on the first, item 2 on the second, and round.
+   * Absent: every item on the agent's engine.
+   */
+  engines?: string[];
+  /** At most 32; more items than this are cut, and the node says so. Default 32. */
+  maxItems?: number;
+  /** At most this many items at once, under the free session slots. */
+  concurrency?: number;
+  cwd?: string;
+  /** Each item's session cap in USD, held to what is left of the run's. */
+  maxBudgetUsd?: number;
+}
+
+/** The most items a `map` node runs. */
+export const MAP_MAX_ITEMS = 32;
+
+/**
+ * A clawo swarm as one node (`src/swarm.ts`): a coordinator session on any
+ * engine adds workers on any engines, which work and talk on the swarm's board,
+ * until the coordinator writes `<swarm-done>`. The node succeeds when the swarm
+ * ends `done`, with the coordinator's summary as its output. It runs
+ * unattended: a swarm whose members all stop with nothing to read ends
+ * `stalled`, and the node fails.
+ */
+export interface SwarmNode extends NodeBase {
+  kind: 'swarm';
+  task: string;
+  coordinator: AgentBinding & {
+    permissionMode?: string;
+    sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+    /** Tools the coordinator runs without asking, and tools it and its workers may not use. Engines `claude` and `grok`. */
+    allowedTools?: string[];
+    disallowedTools?: string[];
+    appendSystemPrompt?: string;
+  };
+  swarm: SwarmSpec;
+  cwd?: string;
 }
 
 /**
@@ -342,6 +624,8 @@ export interface UltraappSynthNode extends NodeBase {
   slug: string;
   /** Where to put the consensus codebase. Absent on runs recorded before builds were versioned: `versions/v1/codebase`. */
   codebasePath?: string;
+  /** The council seats of the build, by name: its members on the run forum. */
+  seats?: string[];
 }
 
 export interface UltraappDeployNode extends NodeBase {
@@ -364,6 +648,8 @@ export type NodeSpec =
   | SubflowNode
   | AutoloopNode
   | GoalNode
+  | MapNode
+  | SwarmNode
   | UltraappSynthNode
   | UltraappDeployNode;
 
@@ -401,6 +687,13 @@ export interface WorkflowSpec {
    * config for what is pushed to agents and what score each post carries.
    */
   forum?: boolean | import('./forum.js').ForumConfig;
+  /**
+   * `agent`: an agent wrote this spec, and `normalizeAgentSpec` (agent-spec.ts)
+   * held it to the session it came from. Its contracts are the agent's, so a
+   * pass of theirs is self-assessed: the run ends `unverified`, never
+   * `verified`, and says so (`RunRecord.selfAssessed`). Absent: the caller wrote it.
+   */
+  authoredBy?: 'agent';
 }
 
 // ─── Persisted records ──────────────────────────────────────────────────────
@@ -423,6 +716,12 @@ export interface NodeRecord {
   evidenceId?: string;
   /** Subflow nodes: the child run this node started, so it stays addressable. */
   childRunId?: string;
+  /**
+   * The node's structured output, validated against its schema: an agent node's
+   * with `jsonSchema`, a map node's array. What `structured_eq` and a later
+   * `map` node read. Cleared by a visit that produced none.
+   */
+  structured?: unknown;
   /**
    * Times a resume found this node running, i.e. its process stopped part-way
    * through it. Execution is at-least-once, so the node runs again from the top;
@@ -486,6 +785,30 @@ export interface ContractDrift {
 
 export interface RunRecord {
   runId: string;
+  /**
+   * The session that started this run (a delegate call, a mode run), set by the
+   * caller at start (`StartOptions.parentSession`) and carried into the runs it
+   * starts (subflows, fan-out goal agents); every node sees it as
+   * `NodeContext.parentSession`. The run's sessions carry the run
+   * (`ownerRunId`), so the session manager can count the run in that session's
+   * tree: its spend, its being busy, its stop, its workspace lineage.
+   */
+  parentSession?: string;
+  /**
+   * What the session the run is for may do (`StartOptions.permissionLimits`),
+   * carried into the runs it starts like `parentSession`. Every agent the run's
+   * nodes start without permissions of their own (fan-out and council agents,
+   * agent, map and fix sessions) is held to it (`heldPermissions`), so a run
+   * started for a session never runs an agent looser than that session may.
+   */
+  permissionLimits?: import('./limits.js').PermissionLimits;
+  /**
+   * An agent-written spec (`WorkflowSpec.authoredBy`): which of its contracts
+   * were the agent's (`run`, the run-level one unless the caller supplied it;
+   * `nodes`, verifiers' inline ones), and `passed` once the run ended on a pass
+   * of one of them, which is why it is `unverified` rather than `verified`.
+   */
+  selfAssessed?: { run?: boolean; nodes?: string[]; passed?: boolean };
   /**
    * The forum this run's agent belongs to when the forum is another run's: a
    * fan-out goal agent's child run carries its parent's forum and its own name
@@ -591,7 +914,8 @@ export type KernelEvent =
   | { ts: string; type: 'run_state'; state: RunState; outcome?: RunOutcome; error?: string }
   | { ts: string; type: 'node_state'; node: string; state: NodeState; attempt?: number; error?: string }
   | { ts: string; type: 'node_output'; node: string; text: string }
-  | { ts: string; type: 'steer'; node: string; text: string }
+  /** `postId`: the forum post the steer was also written as, when there is one. */
+  | { ts: string; type: 'steer'; node: string; text: string; postId?: string }
   /** A node finished holding `count` steers, taken in the order they were logged. */
   | { ts: string; type: 'steer_consumed'; node: string; count: number }
   | { ts: string; type: 'evidence'; node: string; evidenceId: string; passed: boolean }

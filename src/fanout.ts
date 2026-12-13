@@ -27,6 +27,11 @@ import type {
 import { type Logger } from './logger.js';
 import { mapBounded } from './concurrency.js';
 import { sanitizeCwd } from './validation.js';
+import { DEFAULT_WORKSPACE_WAIT_MS } from './workspace-lock.js';
+import { fenceForumText } from './kernel/forum/render.js';
+import { memberSendOptions, memberTurnTimeoutMs } from './member-run.js';
+import { deniedToolsProblem, heldPermissions, type PermissionLimits } from './kernel/limits.js';
+import { fallbackEnginesToolsProblem } from './failover.js';
 import * as path from 'node:path';
 
 /** Minimal SessionManager surface used by Fanout (avoids a circular import). */
@@ -63,6 +68,17 @@ export interface FanoutAgentSpec extends AgentBinding {
    * matters here because every agent shares the one project directory.
    */
   sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+  /** Tools the agent runs without asking, and tools it may not use (engines `claude` and `grok`). */
+  allowedTools?: string[];
+  disallowedTools?: string[];
+  /** Claude Code's ultracode (dynamic workflows) for this agent's session; Claude engine only. */
+  ultracode?: boolean;
+  /**
+   * The reply is a JSON value that conforms to this JSON Schema (JSON text, or a
+   * file path relative to the agent's directory): the session reads it, and it is
+   * the agent's `structured` result.
+   */
+  jsonSchema?: string;
 }
 
 export interface FanoutConfig {
@@ -77,16 +93,30 @@ export interface FanoutConfig {
   synthesisEngine?: EngineType;
   /** The ACP agent preset the synthesis pass starts when `synthesisEngine` is `acp`. */
   synthesisAcpAgent?: string;
+  /** The A2A agent (a preset id or its URL) the synthesis pass talks to when `synthesisEngine` is `a2a`. */
+  synthesisA2aAgent?: string;
   /**
-   * Permission mode for the synthesis pass. Defaults to `bypassPermissions`
-   * like the agents do, but a read-only fan-out has to pass `plan` here too:
-   * synthesis shares the project directory, so a writable synthesiser can edit
-   * the code the read-only agents were only allowed to look at.
+   * Kept for callers that set it. The synthesis pass reads the agents' answers
+   * and writes one of its own, so it always runs read-only: `permissionMode:
+   * 'plan'` and `sandboxMode: 'read-only'` (an ACP agent, which cannot be held
+   * to a sandbox, gets `plan` alone).
    */
   synthesisPermissionMode?: PermissionMode;
   agentTimeoutMs?: number;
   maxTurnsPerAgent?: number;
   maxBudgetUsd?: number;
+  /**
+   * `workspaceLock` for every agent's session (default `serialize`): agents that
+   * can write and share a workspace take turns; read-only agents, and agents
+   * each in a directory of its own, run in parallel. `off` runs them all at once.
+   */
+  workspaceLock?: 'serialize' | 'off';
+  /**
+   * How long a writable agent waits for the agents ahead of it in its
+   * workspace. Default: the number of agents times `agentTimeoutMs`, or an
+   * hour when that is longer. The kernel's node passes its own timeout.
+   */
+  workspaceLockTimeoutMs?: number;
   /**
    * Identity for this run, supplied by the kernel.
    *
@@ -96,10 +126,19 @@ export interface FanoutConfig {
    * One execution, one identity.
    */
   runId?: string;
+  /**
+   * What the agents' and the synthesis pass's session names start with
+   * (`<prefix>-<agent>`); default the fan-out's id. The kernel names them for
+   * the node's visit and attempt, so an attempt it abandoned, still stopping its
+   * own sessions, never stops a retry's.
+   */
+  sessionPrefix?: string;
   /** Polled before each queued agent starts and before synthesis; set by the kernel. */
   signal?: { aborted: boolean };
   /** Text put in front of an agent's message, such as the run forum's brief for it. */
   agentPreface?: (agent: string) => string | undefined;
+  /** Put `agentPreface` after the agent's message instead, so the message's first line stays first. */
+  agentPrefaceAfter?: boolean;
   /**
    * Called once an agent's session is up, with the session's name; the returned
    * function is called when the agent finishes. The run forum joins the agent here.
@@ -107,6 +146,19 @@ export interface FanoutConfig {
   onAgentSession?: (agent: string, sessionName: string) => (() => void) | undefined;
   /** An agent's reply so far as it streams, and then its whole reply (the forum posts written in it). */
   onAgentText?: (agent: string, text: string) => void;
+  /**
+   * The name the synthesis pass goes by with `agentPreface`, `onAgentSession`
+   * and `onAgentText` (its forum member name); without it those hooks are for
+   * the agents alone.
+   */
+  synthesisName?: string;
+  /**
+   * What the session the fan-out runs for may do, set by the kernel from its run
+   * (`RunRecord.permissionLimits`): every agent is held to it (`heldPermissions`),
+   * so one that names no permission mode bypasses permissions only where the
+   * session does.
+   */
+  permissionLimits?: PermissionLimits;
 }
 
 export interface FanoutAgentResult {
@@ -130,8 +182,18 @@ export interface FanoutAgentResult {
   durationMs: number;
   /** What this agent's turn cost, as its send measured it. */
   costUsd?: number;
+  /** How long the agent's turn waited for its workspace, behind another writing agent's. */
+  workspaceWaitMs?: number;
   /** A goal agent: the child run its goal ran in, and how the goal ended. */
   goal?: { runId: string; status?: string; tokensUsed?: number; threadId?: string };
+  /** With `jsonSchema`: the value the reply carries, checked, and why there is none. */
+  structured?: unknown;
+  structuredError?: string;
+  /** An agent in a worktree of its own (kernel `workspace: 'worktree'`): its branch, and the commit its work was saved as. */
+  branch?: string;
+  commit?: string;
+  /** Where that worktree was; it is still there when its work could not be committed. */
+  worktree?: string;
 }
 
 export interface FanoutSession {
@@ -176,6 +238,8 @@ function agentMessage(spec: FanoutAgentSpec, task: string): string {
 export class Fanout {
   private session: FanoutSession;
   private _aborted = false;
+  /** The sessions of turns in flight: an abort stops them, as a cancelled agent node's is. */
+  private readonly _live = new Set<string>();
 
   constructor(
     private config: FanoutConfig,
@@ -201,6 +265,13 @@ export class Fanout {
   abort(): void {
     this._aborted = true;
     this.session.status = 'aborted';
+    // A turn in flight stops too: left running, it went on editing the tree and spending after the abort.
+    for (const name of this._live) void this.manager.stopSession(name).catch(() => undefined);
+  }
+
+  /** The name of the session `who` (an agent, or `synthesis`) runs in. */
+  private _sessionName(who: string): string {
+    return `${this.config.sessionPrefix ?? this.session.id}-${who}`;
   }
 
   async run(): Promise<FanoutSession> {
@@ -244,15 +315,25 @@ export class Fanout {
         durationMs: 0,
       };
     }
-    const sessionName = `${this.session.id}-${spec.name}`;
+    const sessionName = this._sessionName(spec.name);
     const start = Date.now();
-    const timeoutMs = this.config.agentTimeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS;
+    // An agent that runs as a mode or through a command gets at least that run's own time.
+    const timeoutMs = memberTurnTimeoutMs({ ...spec, engine }, this.config.agentTimeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS);
     // What the agent has written so far, kept for a turn that does not finish.
     let streamed = '';
     let leave: (() => void) | undefined;
     let cwd = this.config.projectDir;
     try {
       cwd = spec.cwd ? sanitizeCwd(path.resolve(this.config.projectDir, spec.cwd))! : this.config.projectDir;
+      // No further than the session the fan-out runs for may go: bypassPermissions only where it does.
+      const limits = this.config.permissionLimits;
+      const refused =
+        deniedToolsProblem(engine, spec.disallowedTools, limits) ??
+        fallbackEnginesToolsProblem(spec.fallbackEngines, [
+          ...new Set([...(spec.disallowedTools ?? []), ...(limits?.disallowedTools ?? [])]),
+        ]);
+      if (refused) throw new Error(refused);
+      const held = heldPermissions(spec, engine, limits);
       await this.manager.startSession({
         name: sessionName,
         cwd,
@@ -260,30 +341,47 @@ export class Fanout {
         model: spec.model,
         ...(spec.effort === undefined ? {} : { effort: spec.effort }),
         baseUrl: spec.baseUrl,
-        permissionMode: spec.permissionMode ?? 'bypassPermissions',
-        sandboxMode: spec.sandboxMode,
+        permissionMode: held.permissionMode as PermissionMode,
+        sandboxMode: held.sandboxMode,
+        ...(held.allowedTools ? { allowedTools: held.allowedTools } : {}),
+        ...(held.disallowedTools ? { disallowedTools: held.disallowedTools } : {}),
         maxTurns: this.config.maxTurnsPerAgent ?? DEFAULT_MAX_TURNS,
         maxBudgetUsd: this.config.maxBudgetUsd,
         customEngine: spec.customEngine,
         ...(spec.acpAgent === undefined ? {} : { acpAgent: spec.acpAgent }),
+        ...(spec.fallbackEngines?.length ? { fallbackEngines: spec.fallbackEngines } : {}),
+        ...(spec.ultracode ? { ultracode: true } : {}),
+        // The agent's output is what background work its turn launches reports (an ultracode workflow,
+        // a background sub-agent, a grok run), not the launch reply: its session is stopped after the
+        // send, which would end that work.
+        awaitBackground: true,
+        ...(spec.jsonSchema !== undefined ? { jsonSchema: spec.jsonSchema } : {}),
+        ...(this.config.workspaceLock ? { workspaceLock: this.config.workspaceLock } : {}),
+        // A writable agent waits at most for the turns of the agents ahead of it in its workspace.
+        workspaceLockTimeoutMs:
+          this.config.workspaceLockTimeoutMs ??
+          Math.max(DEFAULT_WORKSPACE_WAIT_MS, this.config.agents.length * timeoutMs),
+        ...(spec.a2aAgent === undefined ? {} : { a2aAgent: spec.a2aAgent }),
+        ...this._owner(),
       });
+      this._live.add(sessionName);
+      // Aborted while it started: the stop could not reach it then. It gets no task (stopped below).
+      if (this._stopped()) throw new Error('aborted before its turn');
       leave = this.config.onAgentSession?.(spec.name, sessionName);
       const preface = this.config.agentPreface?.(spec.name);
       const message = agentMessage(spec, this.config.task);
       const before = this._stats(sessionName);
-      const result = await this.manager.sendMessage(
-        sessionName,
-        preface ? `${preface}\n\n---\n\n${message}` : message,
-        {
-          timeout: timeoutMs,
-          parentRunId: this.session.id,
-          nodeKind: 'fanout',
-          onChunk: (text: string) => {
-            streamed += text;
-            this.config.onAgentText?.(spec.name, streamed);
-          },
+      const result = await this.manager.sendMessage(sessionName, this._withPreface(message, preface), {
+        timeout: timeoutMs,
+        parentRunId: this.session.id,
+        nodeKind: 'fanout',
+        // Its turn runs as its mode, or through its command, as a send with them does.
+        ...memberSendOptions(spec),
+        onChunk: (text: string) => {
+          streamed += text;
+          this.config.onAgentText?.(spec.name, streamed);
         },
-      );
+      });
       if (result.output) this.config.onAgentText?.(spec.name, result.output);
       const after = this._stats(sessionName);
       // `ok` used to be an unconditional true in this block, i.e. "the call did
@@ -302,8 +400,11 @@ export class Fanout {
         ok,
         output: result.output || (ok ? '' : streamed),
         ...(error ? this._failure(error, timeoutMs) : {}),
+        ...(result.structuredOutput !== undefined ? { structured: result.structuredOutput } : {}),
+        ...(result.structuredOutputError ? { structuredError: result.structuredOutputError } : {}),
         durationMs: Date.now() - start,
         ...(result.usage ? { costUsd: this._charge(result.usage.costUsd) } : {}),
+        ...(result.workspaceWaitMs ? { workspaceWaitMs: result.workspaceWaitMs } : {}),
       };
     } catch (err) {
       return {
@@ -318,10 +419,22 @@ export class Fanout {
       };
     } finally {
       leave?.();
+      this._live.delete(sessionName);
       await this.manager.stopSession(sessionName).catch(() => {
         // Best-effort cleanup; a dead session is fine to ignore.
       });
     }
+  }
+
+  /** The run whose sessions these are: their messages go through its forum. */
+  private _owner(): { ownerRunId?: string } {
+    return this.config.runId ? { ownerRunId: this.config.runId } : {};
+  }
+
+  /** `text` with `preface` before it, or after it when the config asks for that. */
+  private _withPreface(text: string, preface: string | undefined): string {
+    if (!preface) return text;
+    return this.config.agentPrefaceAfter ? `${text}\n\n---\n\n${preface}` : `${preface}\n\n---\n\n${text}`;
   }
 
   /** A failed turn's error, said plainly when the cause was the timeout. */
@@ -359,29 +472,61 @@ export class Fanout {
   }
 
   private async _synthesize(results: FanoutAgentResult[]): Promise<string | undefined> {
-    const sessionName = `${this.session.id}-synthesis`;
+    const sessionName = this._sessionName('synthesis');
+    // The agents' answers are its material, and the forum posts written as
+    // blocks in them were posted already: fenced, a synthesis that quotes one
+    // does not post it again.
     const combined = results
-      .map((r, i) => `### Response ${i + 1} — ${r.agent} (${r.engine}${r.model ? `/${r.model}` : ''})\n\n${r.output}`)
+      .map(
+        (r, i) =>
+          `### Response ${i + 1} — ${r.agent} (${r.engine}${r.model ? `/${r.model}` : ''})\n\n${fenceForumText(r.output)}`,
+      )
       .join('\n\n---\n\n');
-    const prompt =
+    const task =
       `You are synthesizing ${results.length} independent responses to the same task. Produce one ` +
       `consolidated best answer: reconcile agreements, note meaningful disagreements, and keep the ` +
       `strongest ideas from each.\n\nTask:\n${this.config.task}\n\nResponses:\n\n${combined}`;
+    const engine = this.config.synthesisEngine || defaultEngine();
+    const name = this.config.synthesisName;
+    const onText = name ? this.config.onAgentText : undefined;
+    let leave: (() => void) | undefined;
+    let streamed = '';
     try {
+      // Read-only on every engine: it shares the project directory, and its
+      // work is text. An ACP agent cannot be held to a sandbox; `plan` refuses
+      // the permission requests it sends.
       await this.manager.startSession({
         name: sessionName,
         cwd: this.config.projectDir,
-        engine: this.config.synthesisEngine || defaultEngine(),
+        engine,
         model: this.config.synthesisModel,
         ...(this.config.synthesisAcpAgent === undefined ? {} : { acpAgent: this.config.synthesisAcpAgent }),
-        permissionMode: this.config.synthesisPermissionMode ?? 'bypassPermissions',
+        ...(this.config.synthesisA2aAgent === undefined ? {} : { a2aAgent: this.config.synthesisA2aAgent }),
+        permissionMode: 'plan',
+        ...(engine === 'acp' || engine === 'a2a' ? {} : { sandboxMode: 'read-only' as const }),
+        // Stopped after its send too: background work its turn launches reports before it is.
+        awaitBackground: true,
         maxTurns: this.config.maxTurnsPerAgent ?? DEFAULT_MAX_TURNS,
         maxBudgetUsd: this.config.maxBudgetUsd,
+        ...this._owner(),
       });
-      const result = await this.manager.sendMessage(sessionName, prompt, {
+      this._live.add(sessionName);
+      if (this._stopped()) throw new Error('aborted before its turn');
+      leave = name ? this.config.onAgentSession?.(name, sessionName) : undefined;
+      const preface = name ? this.config.agentPreface?.(name) : undefined;
+      const result = await this.manager.sendMessage(sessionName, this._withPreface(task, preface), {
         timeout: this.config.agentTimeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS,
         parentRunId: this.session.id,
+        ...(name && onText
+          ? {
+              onChunk: (text: string) => {
+                streamed += text;
+                onText(name, streamed);
+              },
+            }
+          : {}),
       });
+      if (name && onText && result.output) onText(name, result.output);
       if (result.usage) this._charge(result.usage.costUsd);
       // `sendMessage` reports a turn-level failure (auth loss mid-turn, invalid
       // model, rate-limit exhaustion) by RETURNING `{error}`, not by throwing —
@@ -401,6 +546,8 @@ export class Fanout {
       this.logger?.error?.(`Fanout synthesis failed: ${msg}`);
       return undefined;
     } finally {
+      leave?.();
+      this._live.delete(sessionName);
       await this.manager.stopSession(sessionName).catch(() => {
         // Best-effort cleanup.
       });

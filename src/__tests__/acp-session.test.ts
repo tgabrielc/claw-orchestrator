@@ -10,9 +10,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PersistentAcpSession } from '../persistent-acp-session.js';
+import '../qoder-acp-extension.js';
 import { validatePreset, resolveAcpAgent, resolveCustomEngine, _resetEnginePresetCache } from '../engine-presets.js';
 import { __rejectCustomEngineOverHttpForTest as rejectOverHttp } from '../embedded-server.js';
 import type { AcpAgentConfig, SessionConfig, TurnResult } from '../types.js';
+import { toolStream } from './helpers/tool-stream.js';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/acp-agent.mjs', import.meta.url));
 const live: PersistentAcpSession[] = [];
@@ -61,6 +63,20 @@ describe('acp engine', () => {
     expect(second.text).toMatch(/^echo:again turn=2/);
   });
 
+  it('opens a new agent session on newConversation, on the same process, with the instructions again', async () => {
+    const s = await open({ appendSystemPrompt: 'CHARTER' });
+    await turn(s, 'hello');
+    const before = s.agentSessionId;
+    const pid = s.pid;
+    expect((await s.contextBreakdown())?.totalTokens).toBe(500);
+    await s.newConversation();
+    expect(s.agentSessionId).not.toBe(before);
+    expect(s.pid).toBe(pid);
+    expect(await s.contextBreakdown()).toBeUndefined();
+    const fresh = await turn(s, 'again');
+    expect(fresh.text).toMatch(new RegExp(`^echo:CHARTER\\n\\n---\\n\\nagain turn=1 session=${s.agentSessionId}`));
+  });
+
   it('refuses sandboxMode read-only instead of running writable under that label', () => {
     const cwd = os.tmpdir();
     expect(
@@ -107,11 +123,52 @@ describe('acp engine', () => {
     });
   });
 
+  it("streams the agent's tool calls to the send, a call reported already over included", async () => {
+    const s = await open();
+    const tools = toolStream();
+    await s.send('FAILED_TOOL', { waitForComplete: true, callbacks: tools.callbacks });
+    expect(tools.streamed()).toEqual([
+      { event: 'tool_use', name: 'run tests', id: 'f1', input: { command: 'npm test' } },
+      { event: 'tool_result', name: 'run tests', id: 'f1', isError: true },
+      { event: 'tool_use', name: 'read file', id: 't1' },
+      { event: 'tool_result', name: 'read file', id: 't1' },
+    ]);
+  });
+
+  it("adds up an agent's usage when its preset says each turn reports its own (`usage: 'turn'`)", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-acp-'));
+    const s = new PersistentAcpSession({
+      name: 'acp-turn-usage',
+      cwd,
+      acpAgent: { ...agent(), usage: 'turn' },
+    } as SessionConfig);
+    live.push(s);
+    await s.start();
+    await turn(s, 'one');
+    await turn(s, 'two');
+    // The fixture reports 100 then 200 input tokens: as turns they are 300, as totals they would be 200.
+    expect(s.getStats()).toMatchObject({ tokensIn: 300, tokensOut: 30, cachedTokens: 120 });
+  });
+
   it('answers a permission request from the permission mode, without waiting', async () => {
     const allowing = await open({ permissionMode: 'bypassPermissions' });
     expect((await turn(allowing, 'PERMISSION')).text).toContain('permission=yes');
     const planning = await open({ permissionMode: 'plan' });
     expect((await turn(planning, 'PERMISSION')).text).toContain('permission=no');
+  });
+
+  it('answers by the kind of call: acceptEdits edits but runs no command, dontAsk only reads', async () => {
+    const edits = await open({ permissionMode: 'acceptEdits' });
+    expect((await turn(edits, 'PERMISSION')).text).toContain('permission=yes');
+    expect((await turn(edits, 'PERMISSION:read')).text).toContain('permission=yes');
+    expect((await turn(edits, 'PERMISSION:execute')).text).toContain('permission=no');
+    expect((await turn(edits, 'PERMISSION:fetch')).text).toContain('permission=no');
+    expect((await turn(edits, 'PERMISSION:other')).text).toContain('permission=no');
+    const asksNot = await open({ permissionMode: 'dontAsk' });
+    expect((await turn(asksNot, 'PERMISSION:search')).text).toContain('permission=yes');
+    expect((await turn(asksNot, 'PERMISSION')).text).toContain('permission=no');
+    const bypass = await open({ permissionMode: 'bypassPermissions' });
+    expect((await turn(bypass, 'PERMISSION:execute')).text).toContain('permission=yes');
   });
 
   it('fails a turn the agent did not end normally, and counts it', async () => {
@@ -144,6 +201,84 @@ describe('acp engine', () => {
     expect(crashing.isReady).toBe(false);
     const slow = await open();
     await expect(turn(slow, 'SLOW', 300)).rejects.toThrow(/Timeout/);
+  });
+
+  it('interrupts the prompt in flight with session/cancel: it ends cancelled, and the session carries on', async () => {
+    const s = await open({ permissionMode: 'bypassPermissions' });
+    expect(s.interruptRun()).toBe(false);
+    const pid = s.pid;
+    let held = false;
+    s.on('text', (t: string) => {
+      if (t === 'held') held = true;
+    });
+    const running = turn(s, 'HOLD ASK_AFTER_CANCEL');
+    await expect.poll(() => held, { timeout: 5_000, interval: 10 }).toBe(true);
+    expect(s.interruptRun()).toBe(true);
+    await expect(running).rejects.toThrow(/stopped the turn: cancelled/);
+    const result = s
+      .getHistory()
+      .filter((h) => h.type === 'result')
+      .at(-1)?.event as Record<string, unknown>;
+    expect(result).toMatchObject({ stop_reason: 'cancelled', is_error: true });
+    // A permission the agent asks for after the cancel is answered `cancelled`, as ACP requires,
+    // where the session's permission mode would have allowed it.
+    expect(result.result).toBe('held permission=cancelled');
+    expect(s.getStats()).toMatchObject({ turns: 1, turnsSucceeded: 0 });
+    // The agent process and its session stay: the next send carries on the conversation.
+    expect(s.interruptRun()).toBe(false);
+    expect(s.isReady).toBe(true);
+    expect(s.pid).toBe(pid);
+    expect((await turn(s, 'again')).text).toMatch(/^echo:again turn=2 session=/);
+  });
+
+  it('sends a prompt again that an agent still settling from a cancel ended at once, doing nothing', async () => {
+    const s = await open({ permissionMode: 'bypassPermissions' }, { FIXTURE_STALE_CANCEL_MS: '300' });
+    let held = false;
+    s.on('text', (t: string) => {
+      if (t === 'held') held = true;
+    });
+    const running = turn(s, 'HOLD');
+    await expect.poll(() => held, { timeout: 5_000, interval: 10 }).toBe(true);
+    expect(s.interruptRun()).toBe(true);
+    await expect(running).rejects.toThrow(/stopped the turn: cancelled/);
+    // Sent at once after the cancel, it ends `cancelled` with nothing done; sent again, it runs.
+    const again = await turn(s, 'again');
+    expect(again.text).toMatch(/^echo:again turn=2 session=\S+ stale=1$/);
+    expect(s.getStats()).toMatchObject({ turns: 2, turnsSucceeded: 1 });
+  });
+
+  it('counts a run a tool call launched that reports by a file, and gives its report as an engine turn', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-acp-run-'));
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'clawo-acp-'));
+    const s = new PersistentAcpSession({
+      name: 'acp-test',
+      cwd,
+      acpAgent: { ...agent(), extension: 'qoder' },
+    } as SessionConfig);
+    live.push(s);
+    await s.start();
+    const reports: string[] = [];
+    s.on('unsolicited_result', (r: { text: string }) => reports.push(r.text));
+    const launched = await turn(s, `LAUNCH_FILE_RUN:${dir}`);
+    expect(launched.text).toMatch(/^echo:LAUNCH_FILE_RUN/);
+    expect(s.pendingBackground()).toBe(1);
+    // Nothing reports while the run goes on.
+    await new Promise((r) => setTimeout(r, 2_500));
+    expect(s.pendingBackground()).toBe(1);
+    fs.writeFileSync(
+      path.join(dir, 'output.json'),
+      JSON.stringify({
+        runId: 'wf_1',
+        workflowName: 'deep-research',
+        status: 'completed',
+        result: { summary: 'the answer' },
+      }),
+    );
+    await expect.poll(() => s.pendingBackground(), { timeout: 6_000, interval: 50 }).toBe(0);
+    expect(reports).toEqual(['the answer\n\nQoder deep-research run wf_1 completed.']);
+    // The run reports once; the next turn is a plain one.
+    expect((await turn(s, 'again')).text).toMatch(/^echo:again turn=2/);
+    expect(s.pendingBackground()).toBe(0);
   });
 
   it('runs the agent under the launcher', async () => {

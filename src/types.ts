@@ -3,7 +3,15 @@
  */
 
 // Re-export model types and functions from centralized registry
+import type { ModeResult, ModeSpec, ModeVerb, NativeModes } from './modes.js';
 import type { ModelPricing, ProviderName, ModelDef } from './models.js';
+import type { ExecutorOutcome, ExecutorSpec } from './orchestrator.js';
+import type { FailoverRecord } from './failover.js';
+import type { DelegationSpec } from './delegation.js';
+import type { SwarmSpec } from './swarm.js';
+
+/** How an MCP server is reached: a process on stdio, streamable HTTP, or the older SSE transport. */
+export type McpTransport = 'stdio' | 'http' | 'sse';
 import { getAliases } from './models.js';
 import type { FailureKind } from './failure-kind.js';
 export type { ModelPricing, ProviderName, ModelDef };
@@ -37,8 +45,9 @@ export type PermissionMode = 'acceptEdits' | 'bypassPermissions' | 'default' | '
 // Engines do not share one ladder, so a level is requested here and clamped by
 // whichever wrapper receives it. Claude Code takes low|medium|high|xhigh|max,
 // Codex adds `ultra` above `max`, Grok stops at `xhigh`, Antigravity at `high`,
-// and OpenCode forwards the level to its provider without validating it. Each
-// wrapper documents its own clamp; none of them silently drops the field.
+// OpenCode forwards the level to its provider without validating it, and Cursor
+// picks the model id Cursor lists at that level (logging when it lists none).
+// Each wrapper documents its own clamp; none of them silently drops the field.
 export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'auto'] as const;
 export type EffortLevel = (typeof EFFORT_LEVELS)[number];
 
@@ -55,8 +64,28 @@ export const ENGINE_TYPES = [
   'opencode',
   'custom',
   'acp',
+  'a2a',
 ] as const;
 export type EngineType = (typeof ENGINE_TYPES)[number];
+
+// ─── MCP servers ────────────────────────────────────────────────────────────
+
+/** An MCP server the session starts as a process and talks to over stdio. */
+export interface McpStdioServerSpec {
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+}
+
+/** An MCP server the session reaches at a URL: streamable HTTP (`http`, the default) or legacy SSE. */
+export interface McpRemoteServerSpec {
+  url: string;
+  headers?: Record<string, string>;
+  transport?: 'http' | 'sse';
+}
+
+/** One entry of `SessionConfig.mcpServers`. */
+export type McpServerSpec = McpStdioServerSpec | McpRemoteServerSpec;
 
 /** Common execution binding shared by every directly configured agent. */
 export interface AgentBinding {
@@ -69,6 +98,23 @@ export interface AgentBinding {
    * config can carry an environment; `session_start` takes inline configs.
    */
   acpAgent?: string;
+  /**
+   * Engines the agent's session moves to, in order, when a turn hits a usage
+   * limit: `"codex"`, `"codex:gpt-5.5"`, `"acp:<preset>"` (`SessionConfig.fallbackEngines`).
+   */
+  fallbackEngines?: string[];
+  /** The agent an `a2a` engine talks to: a bundled preset id or the agent's URL. */
+  a2aAgent?: string;
+  /**
+   * The agent's turn runs as this mode (`src/modes.ts`: `"boost"`, `"review@clawo"`, or the
+   * options), as `session_send` `mode` runs a send. Not with `command`.
+   */
+  mode?: ModeSpec;
+  /**
+   * The agent's turn goes through this engine command (`/boost`, `/best-of-n`), as `session_send`
+   * `command` runs a send: checked against the engine's command list first. Not with `mode`.
+   */
+  command?: string;
 }
 
 /**
@@ -123,6 +169,7 @@ export function engineHasNativeConversation(
     case 'cursor':
     case 'grok':
     case 'acp':
+    case 'a2a':
       return true;
     case 'custom':
       // A persistent custom engine is a long-running stdin/stdout process, so it
@@ -237,8 +284,15 @@ export interface CustomEngineConfig {
   permissionModes?: Record<string, string>;
 
   /**
+   * Maps effort levels to the CLI's values for `args.effort`, e.g.
+   * { ultra: 'max' }. With it, a level it leaves out is not passed; without
+   * it, the level goes as named.
+   */
+  effortValues?: Partial<Record<EffortLevel, string>>;
+
+  /**
    * Pricing per 1M tokens for a model the registry cannot price: an unregistered
-   * one, or none. Without it such a model is priced at the claude-sonnet-4-6 rate.
+   * one, or none. Without it such a model is priced at the claude-sonnet-5-5 rate.
    */
   pricing?: { input: number; output: number; cached?: number };
 
@@ -253,6 +307,19 @@ export interface CustomEngineConfig {
    * Applied as global replacements with '***'.
    */
   sanitizePatterns?: string[];
+
+  /**
+   * `text`: a message `/name args` runs the CLI's command `name`, so
+   * `session_command run` and `turnCommand` send commands as messages. Absent:
+   * the session takes no commands.
+   */
+  commandStyle?: 'text';
+
+  /**
+   * The commands the CLI takes (`session_command list`); with them, a name not
+   * listed is refused instead of sent to the model. Needs `commandStyle: 'text'`.
+   */
+  commands?: Array<{ name: string; description?: string; args?: string }>;
 }
 
 // ─── ACP Agent Config ───────────────────────────────────────────────────────
@@ -273,6 +340,50 @@ export interface AcpAgentConfig {
   /** Extra environment for the process. */
   env?: Record<string, string>;
   /** Context window in tokens, when the agent does not report one. */
+  contextWindow?: number;
+  /** Price per million tokens, used only when the agent reports no cost. */
+  pricing?: { input: number; output: number; cached?: number };
+  /**
+   * The agent's own protocol extensions the client reads, by the name they are
+   * registered under (`registerAcpExtension`), e.g. `grok`: how the agent ends a
+   * turn it started itself, and what each turn used.
+   */
+  extension?: string;
+  /**
+   * What the agent's `PromptResponse.usage` counts: the session's running totals
+   * (`session`, the default), or that turn's own usage (`turn`, as `agy acp`
+   * reports it), which is added up instead of taken.
+   */
+  usage?: 'session' | 'turn';
+}
+
+// ─── A2A Agent Config ───────────────────────────────────────────────────────
+//
+// A remote agent that speaks the Agent2Agent protocol (A2A 1.0, JSON-RPC
+// binding). The card at its URL says the rest: its endpoint, whether it
+// streams, the credential it takes.
+
+export interface A2aAgentConfig {
+  /** Display name (logs, session ids); the URL's host when absent. */
+  name?: string;
+  /** The agent's base URL, where `/.well-known/agent-card.json` is, or its card's URL. */
+  url: string;
+  /**
+   * Origins besides the card's own (`https://api.example.com`) where the card may
+   * put the agent's endpoint. Requests go nowhere else.
+   */
+  interfaceOrigins?: string[];
+  /**
+   * The environment variable holding the agent's token, sent as its card asks
+   * (HTTP Bearer, or an API key header). Absent: `CLAWO_A2A_TOKEN_<HOST>[_<PORT>]`,
+   * named after the URL's origin, when it is set.
+   */
+  tokenEnv?: string;
+  /** The agent's skill to use, by its id on the card; needs clawo's session extension. */
+  skill?: string;
+  /** Session fields for the agent's session (a clawo agent: `cwd`, `permissionMode`, …), sent with the first message. */
+  session?: Record<string, unknown>;
+  /** Context window in tokens, for an agent that reports none. */
   contextWindow?: number;
   /** Price per million tokens, used only when the agent reports no cost. */
   pricing?: { input: number; output: number; cached?: number };
@@ -330,6 +441,84 @@ export interface SessionConfig {
    * call re-reads the whole context from cache and cost grows with its size.
    */
   autoCompactPercent?: number;
+  /**
+   * An engine command every message of the session goes through, e.g. `/boost`
+   * on agy or `/best-of-n` on Cursor. A message that is itself a command (it
+   * starts with `/`) is sent as it is. Refused at start on an engine whose
+   * session takes no commands (see `ISession.commandStyle`).
+   */
+  turnCommand?: string;
+  /**
+   * A mode every message of the session runs as (`src/modes.ts`): `boost`,
+   * `teamwork`, `swarm`, `workflow`, `best-of-n`, `deep-research`, `review`,
+   * `goal`, `'verb@route'`, or the options. Never inherited from the defaults file.
+   */
+  mode?: ModeSpec;
+  /**
+   * A turn that left work running in the background (a Claude workflow, a grok
+   * deep-research run) returns when that work reports back, not with the launch
+   * reply. Default false; delegated children, mode runs and orchestration members
+   * set it.
+   */
+  awaitBackground?: boolean;
+  /**
+   * Each turn's message ends with a short note of the clock, when the turn's
+   * time limit ends, and, under a spend cap, the spend left (src/turn-limits.ts).
+   * Default true; false on the `custom` engine, whose message format is the
+   * user's, and on `a2a`, whose remote agent sets its own limits.
+   */
+  turnNote?: boolean;
+  /**
+   * The executor of an orchestrated session (src/orchestrator.ts): another
+   * session, on any engine, that does the work this session's model plans and
+   * checks. `"engine"`, `"engine:model"`, `"acp:<preset>"`, or an `ExecutorSpec`.
+   */
+  executor?: ExecutorSpec | string;
+  /** Set on an executor session: the orchestrated session it works for. */
+  executorOf?: string;
+  /**
+   * The session's agent may hand work to other engines itself (src/delegation.ts):
+   * it gets clawo's delegation tools as an MCP server. `true`, or the engines a
+   * child may run on and how deep and wide delegation goes.
+   */
+  delegation?: DelegationSpec | boolean;
+  /**
+   * The standing forum (src/messaging): a plain session is on it unless this is `false`.
+   * `{ tools: true }`: its agent also gets the messaging tools as an MCP server.
+   */
+  messaging?: boolean | { tools?: boolean };
+  /** Set on a session another session's agent delegated to: that session. */
+  delegatedBy?: string;
+  /**
+   * The session coordinates a swarm (src/swarm.ts): it adds workers on any engines, which work
+   * and talk on one board, by writing blocks in its replies. `true`, or the swarm's limits.
+   */
+  swarm?: SwarmSpec | boolean;
+  /** Set on a swarm's worker: the coordinator's session. */
+  swarmOf?: string;
+  /**
+   * Engines to go on on, in order, when a turn hits a usage or rate limit:
+   * `"engine"`, `"engine:model"`, `"acp:<preset>"`, `"custom:<preset>"`. The
+   * session moves to the next one under the same name, with the conversation
+   * carried over, and the turn is sent again (src/failover.ts).
+   */
+  fallbackEngines?: string[];
+  /**
+   * Whether this session's writing turns take turns with the other writing
+   * sessions in its workspace — one git work tree, or one directory outside git
+   * (src/workspace-lock.ts). `serialize` (the default): a writing turn waits for
+   * the one running there to end. `off`: its turns neither wait nor hold it.
+   */
+  workspaceLock?: 'serialize' | 'off';
+  /** How long a writing turn waits for its workspace before the send fails (default one hour). */
+  workspaceLockTimeoutMs?: number;
+  /**
+   * Antigravity only: the Planner and Executor of agy's Orchestrator model, as
+   * model ids from `agy models` (`gemini-4-neon-high`) or their labels. Passed
+   * in `--settings` for this session only; agy runs the executor only on the
+   * models it allows there, and `getStats().orchestratorRoles` says what ran.
+   */
+  orchestratorRoles?: { planner?: string; executor?: string };
   // System prompts
   systemPrompt?: string;
   appendSystemPrompt?: string;
@@ -346,6 +535,11 @@ export interface SessionConfig {
   forkSession?: boolean;
   // Directories
   addDir?: string[];
+  /**
+   * Claude Code only: directories whose instruction files (CLAUDE.md, rules) the session loads, as
+   * `--instruction-dirs`; each is also added as a directory the session may use.
+   */
+  instructionDirs?: string[];
   // Effort & model
   effort?: EffortLevel;
   modelOverrides?: Record<string, string>;
@@ -357,6 +551,13 @@ export interface SessionConfig {
   fallbackModel?: string | string[];
   jsonSchema?: string;
   mcpConfig?: string | string[];
+  /**
+   * MCP servers for this session, by name, on every engine that can take them
+   * per session (src/mcp-servers.ts): given beside the user's own MCP
+   * configuration, never written into it. An engine that cannot take them
+   * refuses the session at start.
+   */
+  mcpServers?: Record<string, McpServerSpec>;
   settings?: string;
   /**
    * Enable Claude Code "ultracode" / dynamic workflows for this session (Claude engine only).
@@ -368,6 +569,19 @@ export interface SessionConfig {
    * send returns and `turnsSucceeded` does not count; its cost is counted.
    */
   ultracode?: boolean;
+  /**
+   * Claude engine only. Opt the session into fast mode (the `fastMode` settings key), which a
+   * headless process is otherwise refused (`sdk_opt_in_required`). The account and model must
+   * allow it; `getStats().fastModeState` says what the CLI made of it.
+   */
+  fastMode?: boolean;
+  /** Claude engine only. The advisor model the session consults (`--advisor`), for this session only. */
+  advisor?: string;
+  /**
+   * Claude engine only. The output style (`outputStyle` settings key), for this session only;
+   * `/output-style <style>` would write it into the project's settings file.
+   */
+  outputStyle?: string;
   /**
    * Do not save this session to disk.
    *
@@ -386,6 +600,13 @@ export interface SessionConfig {
    * here so the check does not have to read it through a cast.
    */
   skipPersistence?: boolean;
+  /**
+   * Internal, set by the modes that start sessions for a run (council, autoloop,
+   * a workflow's nodes): the run the session belongs to. Not a `session_start`
+   * parameter. Such a session is the run's, and its messages go through the
+   * run's forum rather than the cross-session tools.
+   */
+  ownerRunId?: string;
   betas?: string | string[];
   enableAgentTeams?: boolean;
   // CLI 2.1.111 features
@@ -502,9 +723,9 @@ export interface SessionConfig {
    */
   restricted?: boolean;
   /**
-   * Claude Code: use only the MCP servers in `mcpConfig` (`--strict-mcp-config`).
-   * Without it a session also gets every MCP server of the user's and the
-   * project's configuration; with it and no `mcpConfig`, none.
+   * Claude Code: use only the MCP servers in `mcpConfig` and `mcpServers`
+   * (`--strict-mcp-config`). Without it a session also gets every MCP server of
+   * the user's and the project's configuration; with it and neither, none.
    */
   strictMcpConfig?: boolean;
   /**
@@ -580,6 +801,17 @@ export interface SessionConfig {
    * HTTP, as for `customEngine`).
    */
   acpAgent?: AcpAgentConfig | string;
+  /**
+   * ACP engine only: the agent's session mode to start in, by the id or name it
+   * lists (`session/set_mode`, or its `mode` config option). Refused at start when
+   * the agent offers no such mode.
+   */
+  acpMode?: string;
+  /**
+   * The remote agent — required when engine is 'a2a'. A bundled preset id, the
+   * agent's URL, or, from a local caller only, an inline config.
+   */
+  a2aAgent?: A2aAgentConfig | string;
 }
 
 // ─── Session Stats ───────────────────────────────────────────────────────────
@@ -664,6 +896,14 @@ export interface SessionStats {
   grokSessionId?: string;
   /** ACP session id from `session/new`; a later session loads it with `session/load` or `session/resume`. */
   acpSessionId?: string;
+  /** ACP: the agent's current session mode, as it last reported it. */
+  acpMode?: string;
+  /** ACP: the agent's latest plan (`plan` session update, or an extension's todo list), entries with their status. */
+  acpPlan?: Array<{ content: string; status: string; priority?: string; id?: string }>;
+  /** A2A context id the remote agent keeps the conversation under; a later session continues it (`resumeSessionId`). */
+  a2aContextId?: string;
+  /** Antigravity: the models the last Orchestrator turn planned and executed on, read from agy's transcript. */
+  orchestratorRoles?: { planner?: string; executor?: string };
   /**
    * True when the most recent turn's token counts came from estimateTokens()
    * because the engine reported no usage. Cost derived from those counts is an
@@ -676,6 +916,14 @@ export interface SessionStats {
 
 export interface HookConfig {
   onToolError?: string;
+  /**
+   * Fires once (on Claude Code, again after a compaction or `/clear`) when a turn ends with the
+   * context (the prompt of the turn's last request) past 70% of the session's context window —
+   * the window the engine reports (not in proxy mode, where the CLI reports the window of the
+   * `opus` it is told it runs), a custom engine's `contextWindow`, else the registry's for the
+   * session's model — or past 140,000 tokens when the window is not known.
+   * The session also emits `hook:onContextHigh` with `{ tokensUsed, threshold }`.
+   */
   onContextHigh?: string;
   onStop?: string;
   onTurnComplete?: string;
@@ -701,10 +949,16 @@ export interface SendOptions {
   effort?: EffortLevel;
   plan?: boolean;
   /**
+   * The model for this send only, on an engine whose session takes one per send
+   * (`ISession.perSendModel`); any other engine refuses the turn before it starts.
+   * The session's own model is unchanged.
+   */
+  model?: string;
+  /**
    * Images to attach to this message: absolute paths of PNG, JPEG, GIF or WebP
    * files of at most 20 MB, under the session's directory, an `addDir`, or the
-   * temp directory. Taken by claude, codex, codex-app, agy (as files it opens), grok and opencode; any
-   * other engine refuses the turn rather than send it without them.
+   * temp directory. Taken by claude, codex, codex-app, agy (as files it opens), grok, opencode and cursor;
+   * any other engine refuses the turn rather than send it without them.
    */
   images?: string[];
   autoResume?: boolean;
@@ -722,11 +976,35 @@ export interface SendOptions {
   /** Kernel node kind this turn belongs to (`agent`, `council`, `verifier`, …). */
   nodeKind?: string;
   /**
+   * An engine command for this send only (`/boost`, `/teamwork`, `/best-of-n`):
+   * the message goes through it as through a `turnCommand`. Checked against the
+   * session's command list; one that needs a person is refused.
+   */
+  command?: string;
+  /** Run this send as a mode (`src/modes.ts`); the result carries `mode`. */
+  mode?: ModeSpec;
+  /** This send waits for background work its turn left running (see `SessionConfig.awaitBackground`). */
+  awaitBackground?: boolean;
+  /**
    * Caller-declared task class, for later grouping in the ledger. Never inferred
    * from the prompt — a guessed label would corrupt the comparison it exists to
    * enable.
    */
   taskKind?: string;
+  /**
+   * Set by clawo's own callers, not a tool parameter: the turn's note
+   * (`SessionConfig.turnNote`) goes into a command turn too, inside the
+   * command's argument. The mode runner sets it for the commands whose argument
+   * is a free-text task (boost, teamwork, swarm, workflow, best-of-n).
+   */
+  limitsNote?: boolean;
+  /**
+   * Set by clawo's own callers, not a tool parameter: when the time this turn
+   * belongs to runs out (epoch ms), when that is before its timeout does — a
+   * workflow node's attempt, which also counted the wait for the session and
+   * its workspace. The turn's note says the earlier of the two.
+   */
+  deadlineAt?: number;
 }
 
 // ─── Stream Events ───────────────────────────────────────────────────────────
@@ -772,6 +1050,53 @@ export interface SessionInfo {
   budgetExhausted?: boolean;
   /** The Claude account the session is running under now, when it runs under one. */
   claudeAccount?: string;
+  /** An orchestrated session's executor: its session, engine and model, and what it has spent. */
+  executor?: { session: string; engine: EngineType; model?: string; costUsd?: number };
+  /** An executor session: the orchestrated session it works for. */
+  executorOf?: string;
+  /** A session another session's agent delegated to: that session. */
+  delegatedBy?: string;
+  /** A coordinator's swarm: its state, members, turns and board (src/swarm-runtime.ts `status()`). */
+  swarm?: Record<string, unknown>;
+  /** A swarm's worker: the coordinator's session. */
+  swarmOf?: string;
+  /**
+   * The agents this session's agent delegated to: the sessions live now (engine, model), then the
+   * modes it delegated as runs (run id, verb, how the run stands); whether each is on a task, what
+   * each spent.
+   */
+  delegates?: Array<
+    | {
+        agent: string;
+        session: string;
+        engine: EngineType;
+        model?: string;
+        running: boolean;
+        costUsd: number;
+      }
+    | {
+        agent: string;
+        /** Absent until the run has started. */
+        runId?: string;
+        mode: ModeVerb;
+        status: 'running' | 'done' | 'failed' | 'budgetLimited';
+        running: boolean;
+        costUsd: number;
+      }
+  >;
+  /** The engines the session has moved between on usage limits, oldest first (`fallbackEngines`). */
+  failovers?: FailoverRecord[];
+  /**
+   * The workspace the session's writing turns take turns in, once a turn has
+   * resolved it: who holds it now, how many turns wait for it, and since when
+   * this session's turn has waited, when it is waiting.
+   */
+  workspace?: {
+    path: string;
+    holders: Array<{ session: string; kind: string; since: string; pid: number; local: boolean }>;
+    waiting: number;
+    waitingSince?: string;
+  };
 }
 
 /** A tool call the engine refused to run during a turn. */
@@ -789,6 +1114,8 @@ export interface SendResult {
   /** `limit` when `error` says the account refused the turn. A thrown send error carries the same as `kind`. */
   errorKind?: FailureKind;
   events: StreamEvent[];
+  /** A send run as a mode: the route it took, its members and their spend. */
+  mode?: ModeResult;
   /**
    * Tool calls the engine blocked during this turn. Present only when there was
    * at least one.
@@ -804,11 +1131,19 @@ export interface SendResult {
   permissionDenials?: PermissionDenial[];
   /**
    * Images the engine generated during this turn, as files on this machine.
-   * Present only when there was at least one. Codex is the engine that
-   * generates them (its built-in image generation); the reply text may name
-   * the same files, but this list is the one to read.
+   * Present only when there was at least one. Codex generates them with its
+   * built-in image generation (an animated GIF with its `image_generation_animation`
+   * feature), agy with its `generate_image` tool, and the grok and cursor engines
+   * on the unified Grok CLI with its image tool; the reply text may name the same files, or copies of them, but
+   * this list is the one to read.
    */
   images?: GeneratedImage[];
+  /**
+   * Videos the engine generated during this turn, as files on this machine
+   * (MP4). Present only when there was at least one. The grok and cursor
+   * engines on the unified Grok CLI generate them with its video tool.
+   */
+  videos?: GeneratedVideo[];
   /**
    * Tokens and cost this send added to the session's running totals — `getStats()` accumulates
    * over the session, so it cannot say what one turn cost. Measured inside the per-session send
@@ -825,10 +1160,55 @@ export interface SendResult {
     /** Prompt tokens not read from the cache (cache writes apart), the same measure on every engine. */
     uncachedIn?: number;
   };
+  /**
+   * An orchestrated session's send: the tasks its planner handed the executor
+   * and what each returned, over how many rounds. `usage` covers every turn of
+   * the send, the executor's included.
+   */
+  orchestration?: { executor: string; rounds: number; tasks: ExecutorOutcome[]; stoppedAtMaxRounds?: boolean };
+  /**
+   * How long the turn waited for its workspace, while another session's writing
+   * turn held it (src/workspace-lock.ts). Present only when it waited.
+   */
+  workspaceWaitMs?: number;
+  /**
+   * True when the engine answered the message itself, as an info command that
+   * ran no model (`TurnResult.localCommand`). Such an answer is not a turn: it is
+   * not in the run ledger and not in the conversation a handoff carries.
+   */
+  localCommand?: true;
+  /**
+   * On a session with `jsonSchema`: the value the reply carries, parsed and
+   * checked against the schema. A reply that did not conform was sent back once
+   * with the validation error, and `output` is the answer to that.
+   */
+  structuredOutput?: unknown;
+  /** On a session with `jsonSchema`: why there is no `structuredOutput` (no JSON, or JSON that does not conform). */
+  structuredOutputError?: string;
+  /**
+   * The engines this send moved the session to on usage limits, in order: the
+   * message was sent again on each, and `output` is the last one's answer.
+   */
+  failovers?: FailoverRecord[];
+  /**
+   * The turn was stopped while it ran because its session tree passed a
+   * `maxBudgetUsd` (`LiveBudgetWatch`): `output` is what it had written,
+   * `error` the cap's message, and its run-ledger row has `limited: 'budget'`.
+   * A send whose engine failed the stopped turn instead of answering throws a
+   * `BudgetExceededError` with `stoppedTurnOf` set.
+   */
+  budgetLimited?: true;
 }
 
 export interface GeneratedImage {
   /** Absolute path of the saved image. */
+  path: string;
+  /** The prompt the engine actually used, when it reports one. */
+  revisedPrompt?: string;
+}
+
+export interface GeneratedVideo {
+  /** Absolute path of the saved video. */
   path: string;
   /** The prompt the engine actually used, when it reports one. */
   revisedPrompt?: string;
@@ -865,6 +1245,11 @@ export interface RuleInfo {
 export interface SessionSendOptions {
   effort?: EffortLevel;
   plan?: boolean;
+  /**
+   * The model for this send only, resolved by the session manager. Passed only
+   * to a session that sets `perSendModel`; the session's own model is unchanged.
+   */
+  model?: string;
   /**
    * Absolute paths of images to attach to this message, already checked by the
    * session manager (`validateImagePaths`). An engine that cannot take images
@@ -917,6 +1302,12 @@ export interface RequestUsage {
 export interface TurnResult {
   text: string;
   event: StreamEvent;
+  /**
+   * The engine answered without a model turn: an info command (`/help`, a bare
+   * `/goal`, `/usage`). A wrapper that sets it keeps the context-size figure the
+   * previous turn left and does not count the answer in `turnsSucceeded`.
+   */
+  localCommand?: boolean;
 }
 
 export interface CostBreakdown {
@@ -928,6 +1319,124 @@ export interface CostBreakdown {
   breakdown: { inputCost: number; cachedCost: number; outputCost: number };
   totalUsd: number;
 }
+
+// ─── Engine capabilities (optional ISession methods) ─────────────────────────
+
+/** An engine command a session can run: a slash command, a skill, an RPC. */
+export interface EngineCommand {
+  /** Without the leading `/`, e.g. `boost`, `review`, `my-skill`, `plugin:skill`. */
+  name: string;
+  /** Other names the engine runs the command by (`review` for Claude Code's `code-review`). */
+  aliases?: string[];
+  description?: string;
+  source: 'builtin' | 'skill' | 'custom' | 'plugin' | 'rpc';
+  /** Usage hint for the arguments. */
+  args?: string;
+  /** False: the command answers without an agent turn (an info command). */
+  startsTurn: boolean;
+  /**
+   * How long a send through this command may take when the caller gives no
+   * timeout (agy `/boost` runs for many minutes, `/teamwork` for hours).
+   */
+  defaultTimeoutMs?: number;
+  /** `background`: the command's turn returns at once and its work reports back later. */
+  completes?: 'turn' | 'background';
+  /**
+   * True: the command needs a person (a picker, an interview, a TUI screen) and
+   * cannot run headless. `session_command` refuses it.
+   */
+  needsHuman?: boolean;
+}
+
+/** What running an engine command produced. */
+export interface CommandOutcome {
+  name: string;
+  ok: boolean;
+  /** The command's reply text; `''` is allowed when `ok`. */
+  text: string;
+  /** Structured payload, when the engine gives one (agy's `command_result`, a Claude control response). */
+  data?: unknown;
+  /** Whether an agent turn ran (and was billed and recorded as a turn). */
+  startedTurn: boolean;
+  error?: string;
+  /** The command's turn was stopped at a spend cap while it ran (`SendResult.budgetLimited`). */
+  budgetLimited?: true;
+}
+
+/** One usage window of an engine account: a 5-hour window, a week, a credit balance. */
+export interface QuotaWindow {
+  name: string;
+  usedPercent?: number;
+  remainingPercent?: number;
+  /** ISO time the window resets. */
+  resetsAt?: string;
+}
+
+/** An engine account's remaining quota, as one reader found it. */
+export interface EngineQuota {
+  engine: EngineType;
+  plan?: string;
+  windows: QuotaWindow[];
+  /** Where it was read: `agy /usage`, `codex account/rateLimits/read`, `claude rate_limit_event`, … */
+  source: string;
+  /** ISO time of the reading. */
+  readAt: string;
+  raw?: unknown;
+}
+
+export interface CompactOutcome {
+  ok: boolean;
+  preTokens?: number;
+  postTokens?: number;
+  /**
+   * `fallback`: the engine cannot compact, so clawo summarized the conversation in
+   * a turn and the next send starts a fresh conversation seeded with the summary.
+   */
+  trigger: 'manual' | 'auto' | 'fallback';
+  /** A fallback's summary, in the output tokens its turn reported. */
+  summaryTokens?: number;
+  note?: string;
+}
+
+/** What `rewind` goes back to: the last `turns` turns, or up to a message. */
+export interface RewindTarget {
+  turns?: number;
+  messageId?: string;
+  /** Restore the files the dropped turns changed, too. */
+  files?: boolean;
+}
+
+export interface RewindOutcome {
+  ok: boolean;
+  turnsRemoved?: number;
+  filesRestored?: boolean;
+  note?: string;
+}
+
+export interface AsideOutcome {
+  text: string;
+}
+
+export interface ContextBreakdown {
+  totalTokens: number;
+  windowTokens?: number;
+  categories?: Array<{ name: string; tokens: number }>;
+}
+
+/** A turn the engine started itself (a `/loop` tick, a background workflow reporting back), as recorded. */
+export interface EngineTurn {
+  /** ISO time its result arrived. */
+  at: string;
+  /** The reply, at most the last 2,000 characters. */
+  text: string;
+  ok: boolean;
+  tokensIn: number;
+  tokensOut: number;
+  costUsd: number;
+}
+
+/** What a goal adapter is opened with: what the goal node knows of the thread. */
+export type { ClaudeGoalOpen as GoalSessionOpen } from './claude-goal-session.js';
 
 // ─── ISession Interface ─────────────────────────────────────────────────────
 //
@@ -960,9 +1469,10 @@ export interface ISession {
   /**
    * Hand `text` to the turn in flight, where the engine takes it in at its next
    * tool round. False when no turn is in flight or the engine has no way in
-   * mid-turn (the one-shot engines); the caller then queues it for the next
-   * turn. Claude Code (stream-json input) and the `codex-app` engine
-   * (`turn/steer`) implement it.
+   * mid-turn (the other one-shot engines); the caller then queues it for the
+   * next turn. Claude Code (stream-json input), the `codex-app` engine
+   * (`turn/steer`) and OpenCode 2 (its held server's `/prompt` with delivery
+   * `steer`) implement it.
    */
   deliverMidTurn?(text: string): Promise<boolean>;
 
@@ -972,12 +1482,140 @@ export interface ISession {
   getCost(): CostBreakdown;
 
   // ── Context Management ──────────────────────────────────────────────────
+  /**
+   * Compact the conversation. An engine that cannot resolves with
+   * `event.compacted === false`, which SessionManager reports as not supported.
+   */
   compact(summary?: string): Promise<TurnResult | { requestId: number; sent: boolean }>;
   getEffort(): EffortLevel;
   setEffort(level: EffortLevel): void;
 
   // ── Model ───────────────────────────────────────────────────────────────
   resolveModel(alias: string): string;
+
+  // ── Optional capabilities ──────────────────────────────────────────────
+  //
+  // Each is implemented by the engines that can; SessionManager refuses the
+  // feature with "not supported on <engine>" on a session without it.
+  //
+  // Engine-initiated turns (a `/loop` tick, a scheduled fire, a background
+  // workflow or sub-agent reporting back): the wrapper emits
+  // `SESSION_EVENT.UNSOLICITED_RESULT` with the `TurnResult` (a bare result
+  // `StreamEvent` is read too), never resolves a pending send with it and never
+  // counts it in `turnsSucceeded`. SessionManager records it as an engine turn.
+
+  /**
+   * How `runCommand` reaches the engine. `text`: a `/name args` message is a
+   * command, so SessionManager runs one as a send when there is no `runCommand`.
+   * `rpc`: only through `runCommand`. Absent: the session takes no commands.
+   */
+  readonly commandStyle?: 'text' | 'rpc';
+  /** True: `send()` honours `options.model` for that turn only. */
+  readonly perSendModel?: boolean;
+  /** True: `send()` honours `options.plan` for that turn. */
+  readonly planPerSend?: boolean;
+  /**
+   * True: the engine takes `jsonSchema` itself and shapes the reply to it. Without
+   * it the schema goes in the message (see `structured-output.ts`).
+   */
+  readonly nativeJsonSchema?: boolean;
+  /** True: `forkSession` branches the resumed conversation instead of continuing it. */
+  readonly forksConversation?: boolean;
+  /** What `rewind` takes: a number of turns, a message id, and whether it can restore files. */
+  readonly rewindTargets?: ReadonlyArray<'turns' | 'messageId' | 'files'>;
+  /** How a `sandboxMode: 'read-only'` session is held to it. Absent: such a session is refused or not enforced. */
+  readonly readOnlyMode?: string;
+  /**
+   * The media the engine generates itself, returned as files on the send result
+   * (`images`, `videos`), each with how it is had. Absent: none.
+   */
+  readonly mediaGeneration?: { readonly images?: string; readonly videos?: string };
+  /** The modes the engine runs natively (`src/modes.ts`); read by the mode resolver and `engine_capabilities`. */
+  readonly nativeModes?: NativeModes;
+  /**
+   * What the turn in flight has spent so far, its sub-agents included, where the
+   * engine lets it be read mid-turn (USD); the budget gate polls it to stop a
+   * runaway turn. Undefined: not readable now.
+   */
+  liveSpend?(): number | undefined;
+  /**
+   * Background work the session's turns launched and that has not reported back
+   * yet: a Claude workflow or background sub-agent whose call answered
+   * `async_launched`, a grok `/deep-research` or `/workflow` run on the ACP route.
+   * A piece of work counts until the turn the engine starts to report it has
+   * ended. The session emits `SESSION_EVENT.BACKGROUND_DONE` when this falls to 0,
+   * and when the engine process ends with work still counted (the work ends with
+   * it). Absent: the engine reports no such work.
+   */
+  pendingBackground?(): number;
+  /**
+   * Background work that stopped counting in `pendingBackground` because it did
+   * not report back in time, since the engine process started: it may still be
+   * running in that process. Absent: the engine expires none.
+   */
+  expiredBackground?(): number;
+  /** The MCP server transports this live session's engine takes, where they are its own (an ACP agent's). */
+  readonly mcpTransports?: ReadonlyArray<McpTransport>;
+  /** The executable the session runs, as the wrapper resolved it (its `--version` is the ledger's `engineVersion`). */
+  readonly engineBinary?: string;
+  /**
+   * Leave the conversation the session continues: the next send starts a new
+   * one on the engine (a new chat, session or thread) and the session's stats
+   * carry on. What a compaction falls back to on an engine that cannot compact.
+   */
+  newConversation?(): Promise<void>;
+  /**
+   * Take the capabilities of the installed engine release (its `--version`):
+   * for a wrapper whose capabilities depend on it, as OpenCode 1 and 2 differ.
+   * `start()` applies it; the capability listing applies it to a session it never starts.
+   */
+  applyEngineVersion?(version: string | undefined): void;
+  /**
+   * The commands this session can run. Called per `session_command list`, so cache it when it is
+   * costly; `fresh` reads it again past any cache (agy's `/skills` can come back partial).
+   */
+  listCommands?(opts?: { fresh?: boolean }): Promise<EngineCommand[]>;
+  /** Run one command (`name` without the `/`). */
+  runCommand?(
+    name: string,
+    args?: string,
+    opts?: { timeout?: number; callbacks?: StreamCallbacks },
+  ): Promise<CommandOutcome>;
+  /**
+   * The text `send()` gets for `message` under the session's `turnCommand`
+   * (`command` without the `/`). Without it a `commandStyle: 'text'` session gets
+   * `/<command> <message>`. A wrapper that runs the command another way (an RPC)
+   * returns the message and routes the next send itself.
+   */
+  applyTurnCommand?(command: string, message: string): string;
+  /** Compact, and resolve once the compaction is done. Preferred over `compact()` when present. */
+  compactDetailed?(summary?: string): Promise<CompactOutcome>;
+  /** Answer a question from the conversation's context without adding to it. */
+  askAside?(question: string, opts?: { timeout?: number }): Promise<AsideOutcome>;
+  /**
+   * Why clawo's side question (a throwaway read-only session of the same engine,
+   * `capability-fallbacks.ts`) cannot run for this session, where it has no
+   * `askAside`: the error `session_aside` refuses it with. Undefined when it can run.
+   */
+  readonly asideUnavailable?: string;
+  rewind?(target: RewindTarget): Promise<RewindOutcome>;
+  /**
+   * Switch the model in place (`model` is resolved); true when it did, with no
+   * respawn and later turns priced at the new model; false to fall back to a
+   * restart. A throw fails the switch.
+   */
+  setModelLive?(model: string): Promise<boolean>;
+  /**
+   * Switch the effort in place; true when it did, false to fall back to the next
+   * turn. `setEffort` is called after it either way.
+   */
+  setEffortLive?(level: EffortLevel): Promise<boolean>;
+  /** The context as the engine breaks it down; undefined when it cannot say now. */
+  contextBreakdown?(): Promise<ContextBreakdown | undefined>;
+  /** The engine's own goal loop behind the goal node's surface (`nativeGoal`). */
+  nativeGoalSession?(
+    open?: import('./claude-goal-session.js').ClaudeGoalOpen,
+  ): import('./kernel/nodes/goal.js').GoalSession | undefined;
 
   // ── EventEmitter ────────────────────────────────────────────────────────
   on(event: string, listener: (...args: unknown[]) => void): this;
@@ -1013,6 +1651,14 @@ export interface InboxMessage {
   timestamp: string;
   read: boolean;
   summary?: string;
+  /** The message's post id on the standing forum (`pNNNNN`), what an answer's `re` names. */
+  id?: string;
+  /** Who it was sent to. */
+  to?: string[];
+  /** `message`, `reply` (an answer) or `notice` (from clawo itself, such as an expired message). */
+  kind?: 'message' | 'reply' | 'notice';
+  /** The messages it answers. */
+  re?: string[];
 }
 
 export interface UltraplanResult {
@@ -1025,6 +1671,12 @@ export interface UltraplanResult {
   error?: string;
   /** Set while the process running it has stopped and the run waits for `workflow_resume`; `status` still reads `running`. */
   suspended?: { at: string; reason: string };
+  /**
+   * On a run with a forum: the ASKs nobody has answered yet, such as the
+   * planner's `ASK @user: …`. Answer one with `workflow_forum` `post` (author
+   * `user`, `re` its id).
+   */
+  openAsks?: Array<{ id: string; from: string; to: string[]; title: string }>;
 }
 
 export interface UltrareviewResult {
@@ -1038,6 +1690,16 @@ export interface UltrareviewResult {
   error?: string;
   /** Set while the process running it has stopped and the run waits for `workflow_resume`; `status` still reads `running`. */
   suspended?: { at: string; reason: string };
+  /**
+   * On a run with a forum, while it runs and after: how many posts it has, the
+   * reviewers' FAIL titles so far (`<reviewer>: <title>`, at most 200), and the
+   * ASKs nobody has answered.
+   */
+  forum?: {
+    posts: number;
+    failTitles: string[];
+    openAsks: Array<{ id: string; from: string; to: string[]; title: string }>;
+  };
 }
 
 // ─── Council Types ──────────────────────────────────────────────────────────
@@ -1099,8 +1761,54 @@ export interface CouncilConfig {
   maxTurnsPerAgent?: number;
   maxBudgetUsd?: number;
   defaultPermissionMode?: PermissionMode;
+  /**
+   * What the session the council runs for may do, set by the kernel from its run
+   * (`RunRecord.permissionLimits`): every seat is held to it, so a seat with no
+   * permission mode bypasses permissions only where that session does.
+   */
+  permissionLimits?: import('./kernel/limits.js').PermissionLimits;
   /** Polled like `abort()`; set by the kernel so a cancelled or timed-out run stops opening sessions. */
   signal?: { aborted: boolean };
+  /**
+   * The seats are on a run forum: the charter tells them to post their reviews
+   * there instead of writing `reviews/` files. Set by the kernel with the forum hooks.
+   */
+  forum?: boolean;
+  /**
+   * Responses of the rounds a previous process ran (a resumed run). The council
+   * carries on with the round after the last of them.
+   */
+  previousResponses?: AgentResponse[];
+  /** Text put in front of a seat's round prompt, such as the run forum's brief for it. */
+  agentPreface?: (agent: string, round: number) => string | undefined;
+  /**
+   * Called once a seat's round session is up; the returned function is called
+   * when the seat's round ends. The run forum joins the seat here.
+   */
+  onAgentSession?: (agent: string, sessionName: string, round: number, cwd: string) => (() => void) | undefined;
+  /** A seat's reply so far as it streams, and then each whole reply of its round (the forum posts written in it). */
+  onAgentText?: (agent: string, text: string, round: number) => void;
+  /** Called once a round's replies are in, before the votes are counted: the round reports are posted here. */
+  onRoundEnd?: (round: number, results: CouncilRoundResult[]) => Promise<void> | void;
+  /** The user's messages for one seat's prompt in this round, rendered as its `## User Injection`. */
+  takeInjections?: (round: number, agent: string) => string[];
+  /**
+   * The entries of the history block of round `round`'s prompt, from the
+   * responses so far; undefined to build them from `responses` alone.
+   */
+  history?: (round: number, responses: AgentResponse[]) => CouncilHistoryEntry[] | undefined;
+}
+
+/** One seat's result in a round: its response, or the error its round ended with. */
+export type CouncilRoundResult = { agent: string; response: AgentResponse } | { agent: string; error: string };
+
+/** One seat's report in the history block of a round prompt. */
+export interface CouncilHistoryEntry {
+  agent: string;
+  round: number;
+  /** The report with its consensus tag removed. */
+  report: string;
+  consensus: boolean;
 }
 
 export interface AgentResponse {
@@ -1173,6 +1881,24 @@ export interface CouncilReviewResult {
   agentSummaries: Array<{ agent: string; consensus: boolean; preview: string }>;
   /** Reviewer guidance loaded from configs/council-reviewer-prompt.md */
   reviewerGuidance: string;
+  /** The reviews the seats posted on the run forum (`WIN: approve @x …`, `FAIL @x: request changes …`). */
+  forumReviews?: CouncilForumReview[];
+}
+
+/** A review one seat posted on the run forum about another seat's work. */
+export interface CouncilForumReview {
+  /** The post id. */
+  id: string;
+  ts: string;
+  /** The seat that reviewed. */
+  from: string;
+  /** The seats it reviewed. */
+  to: string[];
+  verdict: 'approve' | 'request_changes';
+  title: string;
+  body: string;
+  /** The posts it answers, such as the round report it reviewed. */
+  re: string[];
 }
 
 export interface CouncilAcceptResult {
