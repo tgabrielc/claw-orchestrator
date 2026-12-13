@@ -1296,6 +1296,8 @@ command>` for swarm workers, and `executor.engines` with `<executor-task engine 
 
 ### Fixed
 
+- Each agy
+  `request_usage` event includes `output` when the request reports generated tokens, reported once the step is done.
 - An agy session's model switch takes the names agy lists (an effort suffix, orchestrators, other vendors' models it
   serves), which the registry has no entry for; agy refuses an unknown one at the next turn.
 - A model named with an effort suffix (`gemini-4-hydrogen-high`) has its base model's context window, not the

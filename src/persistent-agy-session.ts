@@ -1177,6 +1177,20 @@ export class PersistentAgySession extends BaseOneShotSession {
       // sums every request of the conversation (see `_turnUsage`).
       let lastRequestPrompt = 0;
       const usageSteps = new Set<string>();
+      const openRequests = new Map<string, AgyUsage>();
+      const reportRequest = (key: string, usage: AgyUsage): void => {
+        openRequests.delete(key);
+        usageSteps.add(key);
+        try {
+          options.callbacks?.onRequestUsage?.({
+            input: usage.input_tokens ?? 0,
+            cacheRead: usage.cache_read_tokens ?? 0,
+            ...(usage.output_tokens !== undefined && { output: usage.output_tokens }),
+          });
+        } catch {
+          /* user callback */
+        }
+      };
       let unindexed = 0;
       let streamedText = false; // the agent's text came as `text_delta` pieces
       let turnStatus: string | undefined;
@@ -1317,18 +1331,13 @@ export class PersistentAgySession extends BaseOneShotSession {
           // `input_tokens` leaves the cached reads out; the prompt is both.
           const prompt = (step.usage.input_tokens ?? 0) + (step.usage.cache_read_tokens ?? 0);
           if (step.step_type === 'agent_response' && prompt > 0) lastRequestPrompt = prompt;
-          // A step updates as it streams: its prompt is reported once (onRequestUsage).
+          // A step updates as it streams: it is reported once (onRequestUsage), when DONE, so its
+          // output is the final count; one still open when the turn ends is reported then.
           const usageKey = `${step.conversation_id ?? ''}#${step.step_index ?? ''}`;
-          if (step.step_type === 'agent_response' && prompt > 0 && !usageSteps.has(usageKey)) {
-            usageSteps.add(usageKey);
-            try {
-              options.callbacks?.onRequestUsage?.({
-                input: step.usage.input_tokens ?? 0,
-                cacheRead: step.usage.cache_read_tokens ?? 0,
-              });
-            } catch {
-              /* user callback */
-            }
+          if (step.step_type === 'agent_response' && (prompt > 0 || openRequests.has(usageKey)) && !usageSteps.has(usageKey)) {
+            const usage = { ...openRequests.get(usageKey), ...step.usage };
+            if (step.state === 'DONE') reportRequest(usageKey, usage);
+            else openRequests.set(usageKey, usage);
           }
           this.emit(AGY_TURN_USAGE_EVENT, { tokensIn: own.input, tokensOut: own.output });
         }
@@ -1496,6 +1505,7 @@ export class PersistentAgySession extends BaseOneShotSession {
         // settled it: the process ran and was billed either way.
         const usage = this._turnUsage(own, turnUsage, numTurns);
         if (turnUsage) this._conversationUsage = turnUsage;
+        for (const [key, open] of openRequests) reportRequest(key, open);
         const accountFor = (): void => {
           // Real usage from the stream (see `_turnUsage`). estimateTokens() is the
           // fallback for a turn that produced none (killed early, crashed, or an
