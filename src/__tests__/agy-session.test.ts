@@ -885,6 +885,33 @@ describe('PersistentAgySession', () => {
       expect(result.text).toBe('I will read a.txt.\nIt says hello.');
     });
 
+    it('counts only the resumed requests when result usage includes earlier turns', async () => {
+      const session = new PersistentAgySession({ name: 'test', cwd: '/tmp', resumeSessionId: CONV });
+      await session.start();
+      const seen: unknown[] = [];
+      const send = session.send('yes', {
+        waitForComplete: true,
+        callbacks: { onRequestUsage: (u) => seen.push(u) },
+      });
+      setTimeout(() => {
+        const step = { step_index: 3, step_type: 'agent_response' };
+        const usage = { input_tokens: 2260, cache_read_tokens: 900, output_tokens: 2 };
+        feedText(mockProc, stepLine({ ...step, state: 'ACTIVE', usage: { ...usage, output_tokens: 1 } }));
+        feedText(mockProc, stepLine({ ...step, state: 'DONE', usage }));
+        const result = {
+          conversation_id: CONV,
+          status: 'SUCCESS',
+          response: 'yes',
+          usage: { input_tokens: 15100, cache_read_tokens: 1200, output_tokens: 4 },
+        };
+        feedText(mockProc, JSON.stringify({ event: 'result', result }) + '\n');
+        closeProc(mockProc, 0);
+      }, 10);
+      await send;
+      expect(session.getStats()).toMatchObject({ tokensIn: 2260, cachedTokens: 900, tokensOut: 2 });
+      expect(seen).toEqual([{ input: 2260, cacheRead: 900, output: 2 }]);
+    });
+
     // agy's `input_tokens` leaves out `cache_read_tokens`; a step updates as it streams.
     it("reports each agent_response step's prompt once (onRequestUsage)", async () => {
       const session = new PersistentAgySession({ name: 'test', cwd: '/tmp', permissionMode: 'bypassPermissions' });
@@ -917,7 +944,7 @@ describe('PersistentAgySession', () => {
       }, 10);
       await sendPromise;
       expect(seen).toEqual([
-        { input: 30_000, cacheRead: 4_000 },
+        { input: 30_000, cacheRead: 4_000, output: 5 },
         { input: 600, cacheRead: 34_000 },
       ]);
     });
@@ -1559,6 +1586,31 @@ describe('PersistentAgySession', () => {
     // event carries real usage. Before that this wrapper estimated ~4 chars per
     // token from the message text, which under-counted the prompt by orders of
     // magnitude (a short prompt estimated ~27 tokens against a real ~15k).
+    it('uses the difference between consecutive result totals when step usage is absent', async () => {
+      const session = new PersistentAgySession({ name: 'test', cwd: '/tmp' });
+      await session.start();
+      for (const usage of [
+        { input_tokens: 12840, output_tokens: 2, cache_read_tokens: 300 },
+        { input_tokens: 15100, output_tokens: 4, cache_read_tokens: 1200 },
+      ]) {
+        const proc = createMockProcess();
+        mockSpawn.mockReturnValue(proc);
+        const send = session.send('hello', { waitForComplete: true });
+        const result = {
+          conversation_id: '11111111-2222-3333-4444-555555555555',
+          status: 'SUCCESS',
+          response: 'ok',
+          usage,
+        };
+        setTimeout(() => {
+          feedText(proc, JSON.stringify({ event: 'result', result }) + '\n');
+          closeProc(proc, 0);
+        }, 10);
+        await send;
+      }
+      expect(session.getStats()).toMatchObject({ tokensIn: 15100, tokensOut: 4, cachedTokens: 1200 });
+    });
+
     it('takes token usage from the result event instead of estimating', async () => {
       const session = new PersistentAgySession({ name: 'test', cwd: '/tmp' });
       await session.start();
@@ -1616,7 +1668,7 @@ describe('PersistentAgySession', () => {
     });
 
     it("measures the context by the turn's last request, not the turn's summed usage", async () => {
-      // agy's `result.usage` sums every request of the turn, and `input_tokens`
+      // agy's `result.usage` sums the conversation, and `input_tokens`
       // leaves the cached reads out. Each `agent_response` step reports its own
       // request; the last one is the context. Shapes from agy 1.5.3.
       const session = new PersistentAgySession({ name: 'test', cwd: '/tmp' });
@@ -1663,6 +1715,7 @@ describe('PersistentAgySession', () => {
 
       // 205,000 of a 1M window, not the summed 806,000 (81%).
       expect(session.getStats().contextPercent).toBe(21);
+      expect(session.getStats()).toMatchObject({ tokensIn: 806_000, cachedTokens: 603_000, tokensOut: 200 });
     });
 
     it('takes the conversation id from the init event', async () => {

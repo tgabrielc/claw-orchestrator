@@ -62,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Resuming an agy conversation no longer counts previous requests again. Each agy
+  `request_usage` event includes `output` when the request reports generated tokens.
 - An agy session's model switch takes the names agy lists (an effort suffix, orchestrators, other vendors' models it
   serves), which the registry has no entry for; agy refuses an unknown one at the next turn.
 - A model named with an effort suffix (`gemini-4-hydrogen-high`) has its base model's context window, not the

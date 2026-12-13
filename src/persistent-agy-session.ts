@@ -15,10 +15,8 @@
  *     back as `--conversation <id>` on later sends — true multi-turn context,
  *     like Codex thread resume. The --log-file scrape is kept only as a fallback
  *     for a turn that dies before emitting any event.
- *   - Real usage: input/output/cache-read tokens come from the `result` event,
- *     so cost is measured rather than guessed. Earlier versions of this wrapper
- *     read plain text and estimated ~4 chars/token, which is now only the
- *     fallback path when no result event arrives.
+ *   - Real usage: each agent_response reports one request's input, output
+ *     and cache reads. The result totals cover the whole conversation.
  *   - Timeout coherence: we derive --print-timeout from the send timeout so the
  *     two never disagree. Since 1.2.6 a headless run has no default timeout at
  *     all unless that flag is passed, so it is now the only bound there is.
@@ -238,6 +236,7 @@ export class PersistentAgySession extends BaseOneShotSession {
    * model sees prior turns. Seeded from `resumeSessionId` when provided.
    */
   private agyConversationId: string | undefined;
+  private previousUsage?: AgyUsage;
 
   /** The checked `--json-schema` value, set by start(). */
   private _jsonSchemaArg: string | undefined;
@@ -548,11 +547,32 @@ export class PersistentAgySession extends BaseOneShotSession {
       let streamedText = false; // the agent's text came as `text_delta` pieces
       let stderr = '';
       let settled = false;
-      let turnUsage: AgyUsage | undefined;
-      // Prompt of the turn's latest request. `result.usage` sums every request
-      // of the turn, so it is the turn's spend, not the context's size.
+      const previousUsage = this.agyConversationId ? this.previousUsage : {};
+      // A missing result (including a timeout) breaks the chain of known totals.
+      this.previousUsage = undefined;
+      let resultUsage: AgyUsage | undefined;
+      // Only the latest main request measures context. Spend includes subagents.
       let lastRequestPrompt = 0;
-      const usageSteps = new Set<string>();
+      const pendingUsage = new Map<string, AgyUsage>();
+      const completed = new Set<string>();
+      const requests = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0 };
+      let hasRequests = false;
+      const reportUsage = (key: string, usage: AgyUsage) => {
+        pendingUsage.delete(key);
+        hasRequests = true;
+        requests.input_tokens += usage.input_tokens ?? 0;
+        requests.output_tokens += usage.output_tokens ?? 0;
+        requests.cache_read_tokens += usage.cache_read_tokens ?? 0;
+        try {
+          options.callbacks?.onRequestUsage?.({
+            input: usage.input_tokens ?? 0,
+            cacheRead: usage.cache_read_tokens ?? 0,
+            output: usage.output_tokens,
+          });
+        } catch {
+          /* user callback */
+        }
+      };
       let turnStatus: string | undefined;
       // agy reports a rejected invocation (bad model/effort pair, unknown slug)
       // as a stream-json result event carrying `error`, and prints nothing on
@@ -659,18 +679,14 @@ export class PersistentAgySession extends BaseOneShotSession {
           // `input_tokens` leaves the cached reads out; the prompt is both.
           const prompt = (step.usage.input_tokens ?? 0) + (step.usage.cache_read_tokens ?? 0);
           if (own && prompt > 0) lastRequestPrompt = prompt;
-          // A step updates as it streams: its prompt is reported once (onRequestUsage).
-          const key = `${step.conversation_id ?? ''}#${step.step_index ?? ''}`;
-          if (prompt > 0 && !usageSteps.has(key)) {
-            usageSteps.add(key);
-            try {
-              options.callbacks?.onRequestUsage?.({
-                input: step.usage.input_tokens ?? 0,
-                cacheRead: step.usage.cache_read_tokens ?? 0,
-              });
-            } catch {
-              /* user callback */
-            }
+          // ACTIVE snapshots can contain partial output. Keep the latest until DONE.
+          const key = `${step.conversation_id ?? this.agyConversationId}#${step.step_index ?? 'pending'}`;
+          const usage = { ...pendingUsage.get(key), ...step.usage };
+          if (!completed.has(key) && (prompt > 0 || usage.output_tokens || pendingUsage.has(key))) {
+            if (step.state === 'DONE') {
+              if (step.step_index !== undefined) completed.add(key);
+              reportUsage(key, usage);
+            } else pendingUsage.set(key, usage);
           }
         }
         // A tool call, or a delegation to a subagent, including the tool steps
@@ -740,7 +756,7 @@ export class PersistentAgySession extends BaseOneShotSession {
               this.emit(SESSION_EVENT.TEXT, reply);
             }
           }
-          if (r.usage) turnUsage = r.usage;
+          if (r.usage) resultUsage = r.usage;
           // Only a non-SUCCESS status is recorded, and it is sticky on purpose: a later
           // SUCCESS in the same turn must not erase a failure agy already reported.
           if (r.status && r.status !== 'SUCCESS') turnStatus = r.status;
@@ -804,11 +820,21 @@ export class PersistentAgySession extends BaseOneShotSession {
         const ok = !hitDeadline && !finishedReason && !turnError && !turnStatus && code === 0 && !emptyResponse;
         this._recordTurnComplete(ok);
 
-        // Real usage from the `result` event. estimateTokens() is the fallback
-        // for a turn that produced no result event (killed, crashed, or an
-        // output-format change) — it is a ~4-chars-per-token guess and was the
-        // only source before agy grew a structured output mode, which is why
-        // this engine's cost figures used to be approximate.
+        for (const [key, usage] of pendingUsage) reportUsage(key, usage);
+        this.previousUsage = resultUsage;
+        let turnUsage: AgyUsage | undefined;
+        if (hasRequests) {
+          turnUsage = requests;
+        } else if (resultUsage && previousUsage) {
+          // Result-only streams need a baseline. An external resume has none.
+          const current = resultUsage;
+          const delta = (key: keyof AgyUsage) => Math.max(0, (current[key] ?? 0) - (previousUsage[key] ?? 0));
+          turnUsage = {
+            input_tokens: delta('input_tokens'),
+            output_tokens: delta('output_tokens'),
+            cache_read_tokens: delta('cache_read_tokens'),
+          };
+        }
         if (turnUsage) {
           this._stats.tokensIn += turnUsage.input_tokens ?? 0;
           this._stats.tokensOut += turnUsage.output_tokens ?? 0;

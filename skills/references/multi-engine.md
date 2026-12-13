@@ -257,10 +257,13 @@ in print mode, with the message as the `-p` argument. Tested with `agy` **1.5.17
 - One-shot execution per message (no persistent subprocess)
 - **Structured output and real usage** — `--output-format stream-json` emits an
   `init` event with the conversation id, progress events, and a final `result`
-  with the response plus input/output/cache-read token counts. agy's input count
-  leaves the cache reads out, so they are counted and priced separately, at the
-  model's cached rate. Plain text and estimated usage remain as compatibility
-  fallbacks when a result event is absent.
+  with the response and conversation totals. Each send counts its own
+  `agent_response` requests once, including subagents. The `request_usage` event
+  reports uncached `input`, `cacheRead` and, when available, `output` from
+  `output_tokens`. Cache reads are priced separately at the model's cached rate.
+  Without request data, the wrapper subtracts the previous result totals.
+  A new conversation starts at zero. A resume with no known baseline uses
+  estimated usage until a baseline is available.
 - **Real conversation continuity**: the engine captures the id from stream-json
   and resumes with `--conversation <id>` on later sends. A private `--log-file`
   scrape remains as a fallback for turns that die before emitting `init`. Seed it

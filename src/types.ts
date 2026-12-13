@@ -906,10 +906,12 @@ export interface StreamCallbacks {
   onRequestUsage?: (usage: RequestUsage) => void;
 }
 
-/** A model request's prompt tokens: `input` not read from the cache (cache writes included), `cacheRead` read from it. */
+/** A model request's tokens: `input` excludes cache reads and includes cache writes. */
 export interface RequestUsage {
   input: number;
   cacheRead: number;
+  /** Generated tokens from agy's per-request `output_tokens`, when reported. */
+  output?: number;
   /** Of `input`, written to the cache, where the engine reports it (`claude`). */
   cacheWrite?: number;
 }
