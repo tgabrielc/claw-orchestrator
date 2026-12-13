@@ -609,8 +609,9 @@ describe('the session manager', () => {
 describe('an ACP agent', () => {
   const FIXTURE = fileURLToPath(new URL('./fixtures/acp-mcp-agent.mjs', import.meta.url));
   const live: PersistentAcpSession[] = [];
-  afterEach(() => {
-    for (const s of live.splice(0)) s.stop();
+  // stop() settles once the agent's tree has ended (taskkill on Windows), so its folder can go next
+  afterEach(async () => {
+    await Promise.all(live.splice(0).map((s) => s.stop()));
   });
 
   async function open(over: Partial<SessionConfig>, env: Record<string, string> = {}) {

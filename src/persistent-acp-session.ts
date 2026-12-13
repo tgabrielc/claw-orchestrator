@@ -724,7 +724,8 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     return this;
   }
 
-  stop(): void {
+  /** Settles once the agent's process tree has been ended (taskkill finished on Windows). */
+  stop(): Promise<void> {
     this._isReady = false;
     this._isPaused = false;
     if (this.conn && this.acpSessionId && this._isBusy) {
@@ -732,11 +733,13 @@ export class PersistentAcpSession extends EventEmitter implements ISession {
     }
     this.conn?.close();
     this.conn = null;
+    let ended: Promise<void> = Promise.resolve();
     if (this.proc) {
-      killEngineTree(this.proc);
+      ended = killEngineTree(this.proc);
       this.proc = null;
     }
     this._endRuns();
+    return ended;
   }
 
   pause(): void {

@@ -186,13 +186,14 @@ export class CodexAppClient extends EventEmitter implements CodexRpc {
    * SIGTERM. What waits on it (a request, a turn's end) fails at once rather
    * than when the process is seen to exit: a job closed to stop it ends now.
    */
-  close(): void {
+  close(): Promise<void> {
     this.rl.close();
     const ended = this.closed;
     this.end('was closed');
-    if (ended && this.proc.exitCode !== null) return;
+    if (ended && this.proc.exitCode !== null) return Promise.resolve();
     const proc = this.proc;
-    killEngineTree(proc);
+    // settles once taskkill has finished (Windows), for a caller that waits on it
+    const killed = killEngineTree(proc);
     const escalate = setTimeout(() => {
       try {
         signalEngineGroup(proc, 'SIGKILL');
@@ -202,6 +203,7 @@ export class CodexAppClient extends EventEmitter implements CodexRpc {
     }, STOPPED_ENGINE_GRACE_MS);
     escalate.unref?.();
     proc.once('exit', () => clearTimeout(escalate));
+    return killed;
   }
 
   private handleLine(line: string): void {

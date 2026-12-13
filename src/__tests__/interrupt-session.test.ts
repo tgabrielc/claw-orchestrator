@@ -104,8 +104,9 @@ describe('an ACP agent', () => {
     });
     const running = s.send('HOLD', { waitForComplete: true }) as Promise<TurnResult>;
     await expect.poll(() => held, { timeout: 5_000, interval: 10 }).toBe(true);
-    const done = () => {
-      s.stop();
+    // stop() settles once the agent's tree has ended (taskkill on Windows), so its folder can go next
+    const done = async () => {
+      await s.stop();
       rmSync(cwd, { recursive: true, force: true });
     };
     return { s, running, done };
@@ -119,7 +120,7 @@ describe('an ACP agent', () => {
       expect(await interruptRunning(s, 'acp')).toEqual({ interrupted: false });
       expect(s.isReady).toBe(true);
     } finally {
-      done();
+      await done();
     }
   });
 
@@ -146,7 +147,7 @@ describe('an ACP agent', () => {
       expect(s.pid).toBeDefined();
     } finally {
       watch.stop();
-      done();
+      await done();
     }
   });
 });

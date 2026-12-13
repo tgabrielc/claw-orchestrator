@@ -55,9 +55,8 @@ export function grokAcpCall(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      killEngineTree(proc);
-      if (err) reject(err);
-      else resolve(value);
+      // settles once the tree has ended, so a caller can remove its folder next (Windows)
+      void killEngineTree(proc).then(() => (err ? reject(err) : resolve(value)));
     };
     const timer = setTimeout(
       () => finish(new Error(`grok agent did not answer ${method} within ${timeoutMs} ms`)),
